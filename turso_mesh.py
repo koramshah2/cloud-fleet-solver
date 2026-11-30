@@ -497,6 +497,138 @@ upstash_del = turso_delete
 upstash_delete = turso_delete
 upstash_keys = turso_keys
 upstash_mget = turso_mget
+def resequence_fleet_accounts(
+    accounts: List[Dict[str, Any]],
+    sync_turso: bool = False,
+    removed_uids: Optional[List[str]] = None,
+) -> tuple[List[Dict[str, Any]], Dict[int, int]]:
+    """
+    Continuously re-indexes active accounts 1..N sorted by prior slot while strictly
+    preserving every account's real identity and verified email fields (zero fake emails).
+    When sync_turso=True, cascades new contiguous indices to account:{uid}, fleet:next_account_index,
+    wallet registry slot numbers (preserving all wallets per Rule 12), and health sets.
+    """
+    valid = [dict(a) for a in (accounts or []) if isinstance(a, dict)]
+    valid.sort(key=lambda a: (int(a.get("index") or 9999), str(a.get("added_at") or ""), str(a.get("user_id") or "")))
+
+    idx_remap: Dict[int, int] = {}
+    reindexed: List[Dict[str, Any]] = []
+    uid_to_new_idx: Dict[str, int] = {}
+    for new_idx, acc in enumerate(valid, start=1):
+        old_idx_raw = acc.get("index")
+        try:
+            old_idx = int(old_idx_raw) if old_idx_raw not in (None, "") else 0
+        except (TypeError, ValueError):
+            old_idx = 0
+        if old_idx and old_idx != new_idx:
+            idx_remap[old_idx] = new_idx
+        acc["index"] = new_idx
+        uid = str(acc.get("user_id") or acc.get("id") or "").strip()
+        if uid:
+            uid_to_new_idx[uid] = new_idx
+        reindexed.append(acc)
+
+    if sync_turso and TURSO_URL and TURSO_TOKEN:
+        turso_set("fleet:accounts", reindexed)
+        turso_set("fleet:next_account_index", str(len(reindexed) + 1))
+
+        # Scrub any bare 1-3 digit slot indices from fleet:deleted_accounts so renumbered slots aren't blocked
+        try:
+            cur_del = turso_smembers("fleet:deleted_accounts") or []
+            rem_set = {str(x).strip() for x in (removed_uids or []) if str(x).strip()}
+            cleaned_del = [
+                str(x).strip() for x in cur_del
+                if str(x).strip() and not (str(x).strip().isdigit() and len(str(x).strip()) <= 3)
+            ]
+            for rx in rem_set:
+                if rx not in cleaned_del and not (rx.isdigit() and len(rx) <= 3):
+                    cleaned_del.append(rx)
+            if cleaned_del != [str(x).strip() for x in cur_del]:
+                turso_set("fleet:deleted_accounts", cleaned_del)
+        except Exception:
+            pass
+
+        # Cascade continuous index updates across account:{uid} and Rule-12-safe wallet metadata
+        for acc in reindexed:
+            uid = str(acc.get("user_id") or "").strip()
+            new_idx = int(acc["index"])
+            if not uid:
+                continue
+            try:
+                cur_a = turso_get(f"account:{uid}")
+                if isinstance(cur_a, dict):
+                    if cur_a.get("index") != new_idx:
+                        cur_a["index"] = new_idx
+                        turso_set(f"account:{uid}", cur_a)
+                else:
+                    turso_set(f"account:{uid}", acc)
+            except Exception:
+                pass
+            if uid in uid_to_new_idx and any(v == new_idx for v in idx_remap.values()):
+                try:
+                    v_obj = turso_get(f"fleet:wallets_vault:{uid}")
+                    if isinstance(v_obj, dict) and v_obj.get("account_index") != new_idx:
+                        v_obj["account_index"] = new_idx
+                        turso_set(f"fleet:wallets_vault:{uid}", v_obj)
+                except Exception:
+                    pass
+
+        if idx_remap:
+            # Update index field inside flat chain directories (never deleting any wallet records per Rule 12)
+            for chain_k in ("fleet:wallets:ton", "fleet:wallets:evm", "fleet:wallets:tron", "fleet:wallets:solana", "fleet:wallets:btc"):
+                try:
+                    w_data = turso_get(chain_k)
+                    changed = False
+                    if isinstance(w_data, dict) and isinstance(w_data.get("accounts"), list):
+                        for entry in w_data["accounts"]:
+                            if isinstance(entry, dict):
+                                e_uid = str(entry.get("user_id") or "").strip()
+                                if e_uid in uid_to_new_idx and entry.get("index") != uid_to_new_idx[e_uid]:
+                                    entry["index"] = uid_to_new_idx[e_uid]
+                                    changed = True
+                        if changed:
+                            w_data["accounts"].sort(key=lambda x: int(x.get("index") or 9999))
+                            turso_set(chain_k, w_data)
+                    elif isinstance(w_data, list):
+                        for entry in w_data:
+                            if isinstance(entry, dict):
+                                e_uid = str(entry.get("user_id") or "").strip()
+                                if e_uid in uid_to_new_idx and entry.get("index") != uid_to_new_idx[e_uid]:
+                                    entry["index"] = uid_to_new_idx[e_uid]
+                                    changed = True
+                        if changed:
+                            w_data.sort(key=lambda x: int(x.get("index") or 9999))
+                            turso_set(chain_k, w_data)
+                except Exception:
+                    pass
+
+            # Remap healthy/revoked session sets onto new contiguous indices
+            max_idx = len(reindexed)
+            active_uids = set(uid_to_new_idx.keys())
+            for h_key in ("fleet:healthy_sessions", "fleet:revoked_sessions"):
+                try:
+                    members = turso_smembers(h_key) or []
+                    remapped: List[str] = []
+                    for m in members:
+                        ms = str(m).strip()
+                        if not ms:
+                            continue
+                        if ms.isdigit() and len(ms) <= 3:
+                            oi = int(ms)
+                            if oi in idx_remap:
+                                remapped.append(str(idx_remap[oi]))
+                            elif 1 <= oi <= max_idx:
+                                remapped.append(ms)
+                        elif ms in active_uids:
+                            remapped.append(ms)
+                    deduped = list(dict.fromkeys(remapped))
+                    turso_set(h_key, deduped)
+                except Exception:
+                    pass
+
+    return reindexed, idx_remap
+
+
 upstash_mset = turso_mset
 upstash_sadd = turso_sadd
 upstash_srem = turso_srem
