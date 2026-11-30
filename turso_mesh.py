@@ -497,6 +497,47 @@ upstash_del = turso_delete
 upstash_delete = turso_delete
 upstash_keys = turso_keys
 upstash_mget = turso_mget
+def get_2fa_password_candidates(acc: Optional[Dict[str, Any]] = None, extra: Optional[List[str]] = None) -> List[str]:
+    """Builds ordered, deduplicated 2FA password candidates using immutable uid/phone first, then slot index."""
+    cands: List[str] = []
+    def _add(val: Any):
+        if isinstance(val, str) and val.strip() and val.strip() not in cands:
+            cands.append(val.strip())
+
+    if isinstance(acc, dict):
+        for k in ("password", "2fa_password", "twofa_password"):
+            _add(acc.get(k))
+    _add(os.getenv("FLEET_2FA_PASSWORD", ""))
+    _add(os.getenv("FLEET_2FA_FALLBACK", ""))
+
+    if isinstance(acc, dict):
+        uid = str(acc.get("user_id") or acc.get("id") or "").strip()
+        idx = acc.get("index")
+        digits = "".join(ch for ch in str(acc.get("phone") or "") if ch.isdigit())
+        lookup_keys = []
+        if uid:
+            lookup_keys.append(f"fleet:custom_2fa:uid:{uid}")
+        if digits:
+            lookup_keys.append(f"fleet:custom_2fa:{digits}")
+        if idx:
+            lookup_keys.append(f"fleet:custom_2fa:{idx}")
+        if lookup_keys and TURSO_URL and TURSO_TOKEN:
+            try:
+                found = turso_mget(lookup_keys) or {}
+                for lk in lookup_keys:
+                    _add(found.get(lk))
+            except Exception:
+                for lk in lookup_keys:
+                    try:
+                        _add(turso_get(lk))
+                    except Exception:
+                        pass
+
+    for ex in (extra or []):
+        _add(ex)
+    return cands
+
+
 def resequence_fleet_accounts(
     accounts: List[Dict[str, Any]],
     sync_turso: bool = False,
@@ -506,7 +547,8 @@ def resequence_fleet_accounts(
     Continuously re-indexes active accounts 1..N sorted by prior slot while strictly
     preserving every account's real identity and verified email fields (zero fake emails).
     When sync_turso=True, cascades new contiguous indices to account:{uid}, fleet:next_account_index,
-    wallet registry slot numbers (preserving all wallets per Rule 12), and health sets.
+    wallet registry slot numbers & slot aliases (preserving all wallets per Rule 12),
+    2FA lookup keys, and health sets.
     """
     valid = [dict(a) for a in (accounts or []) if isinstance(a, dict)]
     valid.sort(key=lambda a: (int(a.get("index") or 9999), str(a.get("added_at") or ""), str(a.get("user_id") or "")))
@@ -530,7 +572,8 @@ def resequence_fleet_accounts(
 
     if sync_turso and TURSO_URL and TURSO_TOKEN:
         turso_set("fleet:accounts", reindexed)
-        turso_set("fleet:next_account_index", str(len(reindexed) + 1))
+        max_idx = len(reindexed)
+        turso_set("fleet:next_account_index", str(max_idx + 1))
 
         # Scrub any bare 1-3 digit slot indices from fleet:deleted_accounts so renumbered slots aren't blocked
         try:
@@ -567,11 +610,21 @@ def resequence_fleet_accounts(
             if uid in uid_to_new_idx and any(v == new_idx for v in idx_remap.values()):
                 try:
                     v_obj = turso_get(f"fleet:wallets_vault:{uid}")
-                    if isinstance(v_obj, dict) and v_obj.get("account_index") != new_idx:
+                    if isinstance(v_obj, dict):
                         v_obj["account_index"] = new_idx
                         turso_set(f"fleet:wallets_vault:{uid}", v_obj)
+                        turso_set(f"fleet:wallets_vault:index_{new_idx}", v_obj)
                 except Exception:
                     pass
+
+        # Prune stale index_N slot aliases > max_idx ONLY (NEVER touch permanent fleet:wallets_vault:{uid} per Rule 12)
+        try:
+            for vk in (turso_keys("fleet:wallets_vault:index_%") or []):
+                suf = str(vk).rsplit("index_", 1)[-1]
+                if suf.isdigit() and int(suf) > max_idx:
+                    turso_delete(vk)
+        except Exception:
+            pass
 
         if idx_remap:
             # Update index field inside flat chain directories (never deleting any wallet records per Rule 12)
@@ -602,29 +655,39 @@ def resequence_fleet_accounts(
                 except Exception:
                     pass
 
-            # Remap healthy/revoked session sets onto new contiguous indices
-            max_idx = len(reindexed)
-            active_uids = set(uid_to_new_idx.keys())
-            for h_key in ("fleet:healthy_sessions", "fleet:revoked_sessions"):
-                try:
-                    members = turso_smembers(h_key) or []
-                    remapped: List[str] = []
-                    for m in members:
-                        ms = str(m).strip()
-                        if not ms:
-                            continue
-                        if ms.isdigit() and len(ms) <= 3:
-                            oi = int(ms)
-                            if oi in idx_remap:
-                                remapped.append(str(idx_remap[oi]))
-                            elif 1 <= oi <= max_idx:
-                                remapped.append(ms)
-                        elif ms in active_uids:
+        # Remap 2FA keys cleanly to active accounts & remove orphaned numeric slot keys > max_idx
+        try:
+            all_2fa_keys = turso_keys("fleet:custom_2fa:%") or []
+            for k2 in all_2fa_keys:
+                suf = k2.rsplit(":", 1)[-1]
+                if suf.isdigit() and len(suf) <= 3 and int(suf) > max_idx:
+                    turso_delete(k2)
+        except Exception:
+            pass
+
+        # Always sanitize healthy/revoked session sets onto active UIDs + valid 1..max_idx indices
+        active_uids = set(uid_to_new_idx.keys())
+        for h_key in ("fleet:healthy_sessions", "fleet:revoked_sessions"):
+            try:
+                members = turso_smembers(h_key) or []
+                remapped: List[str] = []
+                for m in members:
+                    ms = str(m).strip()
+                    if not ms:
+                        continue
+                    if ms.isdigit() and len(ms) <= 3:
+                        oi = int(ms)
+                        if oi in idx_remap:
+                            remapped.append(str(idx_remap[oi]))
+                        elif 1 <= oi <= max_idx:
                             remapped.append(ms)
-                    deduped = list(dict.fromkeys(remapped))
+                    elif ms in active_uids:
+                        remapped.append(ms)
+                deduped = list(dict.fromkeys(remapped))
+                if deduped != [str(x).strip() for x in members]:
                     turso_set(h_key, deduped)
-                except Exception:
-                    pass
+            except Exception:
+                pass
 
     return reindexed, idx_remap
 
