@@ -194,26 +194,54 @@ def build_accounts_slim(accounts: list) -> list:
     return slim
 
 
+def _parse_init_data_auth_date(raw: Any) -> int:
+    """Extracts Unix auth_date timestamp from raw/URL-encoded Telegram initData without mutating tokens."""
+    if not isinstance(raw, str) or not raw:
+        return 0
+    try:
+        import urllib.parse as _up
+        val = raw.strip()
+        if "tgWebAppData=" in val:
+            qs = dict(_up.parse_qsl(val))
+            val = qs.get("tgWebAppData") or val
+        if "%3D" in val or "%26" in val:
+            val = _up.unquote(val)
+        qs = dict(_up.parse_qsl(val))
+        ad = int(qs.get("auth_date") or 0)
+        return ad if ad > 1_000_000_000 else 0
+    except Exception:
+        return 0
+
+
 def build_tokens_summary(tokens_map: dict) -> dict:
-    """Builds a tiny (~2 KB) per-account pool availability summary from miniapp tokens."""
+    """Builds a compact (~4 KB) per-account pool availability + auth_date freshness summary."""
     summary = {}
     if not isinstance(tokens_map, dict):
         return summary
+    pool_specs = (
+        ("PEP", ("pepegram_init_data", "pepe_init_data")),
+        ("CHK", ("chickenland_init_data", "chicken_init_data")),
+        ("MOO", ("moovalley_init_data", "moo_init_data")),
+        ("NAU", ("nautilus_init_data", "nautilusmine_init_data")),
+    )
     for uid, tok in tokens_map.items():
         if not isinstance(tok, dict):
             continue
         pools = []
-        if tok.get("pepegram_init_data") or tok.get("pepe_init_data"):
-            pools.append("PEP")
-        if tok.get("chickenland_init_data") or tok.get("chicken_init_data"):
-            pools.append("CHK")
-        if tok.get("moovalley_init_data") or tok.get("moo_init_data"):
-            pools.append("MOO")
-        if tok.get("nautilus_init_data") or tok.get("nautilusmine_init_data"):
-            pools.append("NAU")
+        auth_dates = {}
+        for label, keys in pool_specs:
+            raw_val = next((tok.get(k) for k in keys if tok.get(k)), None)
+            if raw_val:
+                pools.append(label)
+                ad = _parse_init_data_auth_date(raw_val)
+                if ad:
+                    auth_dates[label] = ad
+        oldest_ad = min(auth_dates.values()) if auth_dates else 0
         summary[str(uid)] = {
             "pools": pools,
             "count": len(pools),
+            "auth_dates": auth_dates,
+            "oldest_auth_date": oldest_ad,
             "synced_at": tok.get("synced_at") or tok.get("updated_at") or 0,
         }
     return summary
