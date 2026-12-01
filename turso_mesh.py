@@ -572,6 +572,9 @@ def resequence_fleet_accounts(
 
     if sync_turso and TURSO_URL and TURSO_TOKEN:
         turso_set("fleet:accounts", reindexed)
+        turso_set("fleet:live_state", {"accounts": reindexed, "timestamp": int(time.time()), "updated_by": "resequence"})
+        turso_delete("fleet_accounts")
+        turso_delete("fleet_live_state")
         max_idx = len(reindexed)
         turso_set("fleet:next_account_index", str(max_idx + 1))
 
