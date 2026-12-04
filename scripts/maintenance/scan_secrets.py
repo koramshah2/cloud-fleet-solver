@@ -205,6 +205,34 @@ def scan_file(file_path: str, repo_dir: str) -> List[Dict[str, Any]]:
     return findings
 
 
+def _load_runtime_2fa_rules(repo_dir: str) -> None:
+    """Loads FLEET_2FA_* values from env/.env at scan time to catch hardcoded 2FA literals."""
+    env_vals: Dict[str, str] = {}
+    env_path = os.path.join(repo_dir, ".env")
+    if os.path.exists(env_path):
+        try:
+            with open(env_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    s = line.strip()
+                    if s and not s.startswith("#") and "=" in s:
+                        k, v = s.split("=", 1)
+                        env_vals[k.strip()] = v.strip().strip("\"'")
+        except Exception:
+            pass
+    existing_ids = {r.get("id") for r in RULES}
+    for key_name in ("FLEET_2FA_PASSWORD", "FLEET_2FA_FALLBACK"):
+        raw = (os.environ.get(key_name) or env_vals.get(key_name) or "").strip()
+        rid = f"hardcoded-{key_name.lower()}"
+        if len(raw) >= 6 and rid not in existing_ids:
+            RULES.append({
+                "id": rid,
+                "name": f"Hardcoded {key_name}",
+                "pattern": re.compile(re.escape(raw)),
+                "severity": "CRITICAL",
+            })
+            existing_ids.add(rid)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Zero-Secret Scanner for AAA AUTO Fleet")
     parser.add_argument("--repo-dir", default=".", help="Base repository directory")
@@ -214,6 +242,7 @@ def main():
 
     args = parser.parse_args()
     repo_dir = os.path.abspath(args.repo_dir)
+    _load_runtime_2fa_rules(repo_dir)
 
     print("🛡️  AAA AUTO Fleet — Automated Secret Scanner")
     print(f"📁 Target Directory: {repo_dir}")
