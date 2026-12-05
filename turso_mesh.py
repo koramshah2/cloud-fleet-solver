@@ -230,6 +230,7 @@ def build_tokens_summary(tokens_map: dict) -> dict:
         ("PAF", ("pixelafk_init_data", "pixel_init_data")),
         ("MT", ("microtrade_init_data", "mt_init_data")),
         ("AGE", ("myage_init_data", "myageapp_init_data")),
+        ("GMX", ("gomxu_init_data", "gomxu_bot_init_data")),
     )
     for uid, tok in tokens_map.items():
         if not isinstance(tok, dict):
