@@ -50,8 +50,15 @@ def edge_request(
         "data": data
     }
     
+    sec = os.getenv("SECRET_KEY", "").strip() or os.getenv("CF_SECRET_KEY", "").strip()
+    proxy_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+    }
+    if sec:
+        proxy_headers["Authorization"] = f"Bearer {sec}"
+
     try:
-        resp = requests.post(node_url, json=payload, timeout=timeout)
+        resp = requests.post(node_url, json=payload, headers=proxy_headers, timeout=timeout)
         if resp.status_code == 200:
             res_data = resp.json()
             if res_data.get("ok"):
