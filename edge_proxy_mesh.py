@@ -13,8 +13,9 @@ import os
 import json
 import time
 import random
+import asyncio
 import requests
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Tuple
 
 CF_EDGE_PROXIES = [
     "https://restore-agy.agorameet.workers.dev/api/fleet-proxy",
@@ -89,3 +90,84 @@ def edge_request(
 def stagger_delay(min_sec: float = 2.0, max_sec: float = 4.5):
     """Inserts a humanized jitter delay to prevent concurrent IP burst bans."""
     time.sleep(random.uniform(min_sec, max_sec))
+
+
+async def edge_fetch(
+    session: Any,
+    method: str,
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    data: Any = None,
+    account_index: int = 1,
+    timeout: float = 15.0,
+) -> Tuple[int, str]:
+    """Async CF Edge mesh HTTP proxy fetch with Master IP Shield (zero direct VM fallback)."""
+    import aiohttp
+
+    sec_key = os.getenv("SECRET_KEY", "").strip() or os.getenv("CF_SECRET_KEY", "").strip()
+    proxy_headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+    }
+    if sec_key:
+        proxy_headers["Authorization"] = f"Bearer {sec_key}"
+
+    payload = {
+        "method": (method or "GET").upper(),
+        "url": url,
+        "headers": dict(headers or {}),
+        "data": data,
+    }
+
+    total_nodes = len(CF_EDGE_PROXIES)
+    if total_nodes == 0:
+        return 0, "no_edge_proxies"
+
+    start_idx = (max(1, int(account_index or 1)) - 1) % total_nodes
+    max_tries = min(3, total_nodes)
+    last_err = "proxy_unreachable"
+
+    for attempt in range(max_tries):
+        node_url = CF_EDGE_PROXIES[(start_idx + attempt) % total_nodes]
+        try:
+            async with session.post(
+                node_url,
+                json=payload,
+                headers=proxy_headers,
+                timeout=aiohttp.ClientTimeout(total=float(timeout)),
+            ) as resp:
+                if resp.status in (502, 503, 504, 520, 521, 522, 523, 524) and attempt + 1 < max_tries:
+                    last_err = f"HTTP {resp.status}"
+                    await asyncio.sleep(0.35)
+                    continue
+                try:
+                    env_data = await resp.json(content_type=None)
+                except Exception:
+                    raw_txt = await resp.text()
+                    last_err = f"non_json:{resp.status}:{raw_txt[:80]}"
+                    if attempt + 1 < max_tries and resp.status >= 500:
+                        await asyncio.sleep(0.35)
+                        continue
+                    return int(resp.status or 502), raw_txt
+
+                if isinstance(env_data, dict) and ("status" in env_data or "ok" in env_data):
+                    up_status = int(env_data.get("status") or resp.status or 502)
+                    up_data = env_data.get("data")
+                    if isinstance(up_data, (dict, list)):
+                        return up_status, json.dumps(up_data)
+                    if up_data is None:
+                        return up_status, ""
+                    return up_status, str(up_data)
+
+                if resp.status >= 500 and attempt + 1 < max_tries:
+                    last_err = f"proxy_bad_envelope:{resp.status}"
+                    await asyncio.sleep(0.35)
+                    continue
+                return int(resp.status or 502), json.dumps(env_data) if isinstance(env_data, (dict, list)) else str(env_data)
+        except (asyncio.TimeoutError, OSError, Exception) as exc:
+            last_err = f"{type(exc).__name__}: {str(exc)[:100]}"
+            if attempt + 1 < max_tries:
+                await asyncio.sleep(0.35)
+                continue
+
+    return 0, f"edge_fetch_failed:{last_err}"
