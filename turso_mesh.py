@@ -676,8 +676,19 @@ def resequence_fleet_accounts(
         # Always sanitize healthy/revoked session sets onto active UIDs + valid 1..max_idx indices
         active_uids = set(uid_to_new_idx.keys())
         for h_key in ("fleet:healthy_sessions", "fleet:revoked_sessions"):
+            set_h_key = f"set:{h_key}"
             try:
-                members = turso_smembers(h_key) or []
+                raw_h = turso_smembers(h_key) or []
+                raw_get_h = turso_get(h_key)
+                raw_set_h = turso_smembers(set_h_key) or []
+                raw_get_set_h = turso_get(set_h_key)
+                merged_raw = []
+                for src in (raw_h, raw_get_h, raw_set_h, raw_get_set_h):
+                    if isinstance(src, list):
+                        merged_raw.extend(src)
+                    elif src is not None and src != "":
+                        merged_raw.append(src)
+                members = list(dict.fromkeys(str(x).strip() for x in merged_raw if str(x).strip()))
                 remapped: List[str] = []
                 for m in members:
                     ms = str(m).strip()
@@ -692,8 +703,11 @@ def resequence_fleet_accounts(
                     elif ms in active_uids:
                         remapped.append(ms)
                 deduped = list(dict.fromkeys(remapped))
-                if deduped != [str(x).strip() for x in members]:
+                if deduped != [str(x).strip() for x in raw_h]:
                     turso_set(h_key, deduped)
+                set_cur = [str(x).strip() for x in (raw_set_h if isinstance(raw_set_h, list) else [])]
+                if deduped != set_cur:
+                    turso_set(set_h_key, deduped)
             except Exception:
                 pass
 
