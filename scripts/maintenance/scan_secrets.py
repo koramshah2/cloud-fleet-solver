@@ -72,6 +72,36 @@ RULES = [
         "name": "Hardcoded Pinata/Cloud JWT",
         "pattern": re.compile(r'(?i)(?:PINATA_JWT|BEARER_TOKEN)\s*[:=]\s*[\'"](eyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,})[\'"]'),
         "severity": "HIGH"
+    },
+    {
+        "id": "tonapi-key",
+        "name": "Hardcoded TonAPI Key",
+        "pattern": re.compile(r'\bAG[A-Z0-9]{50,}\b'),
+        "severity": "HIGH"
+    },
+    {
+        "id": "alchemy-rpc-key",
+        "name": "Hardcoded Alchemy RPC Key",
+        "pattern": re.compile(r'g\.alchemy\.com/v2/[A-Za-z0-9_-]{18,}'),
+        "severity": "HIGH"
+    },
+    {
+        "id": "sentry-dsn-credential",
+        "name": "Hardcoded Sentry DSN Credential",
+        "pattern": re.compile(r'https://[0-9a-f]{32}@[^\s\'"]+ingest[^\s\'"]*sentry\.io/\d+'),
+        "severity": "HIGH"
+    },
+    {
+        "id": "betterstack-heartbeat-url",
+        "name": "Hardcoded BetterStack Heartbeat URL",
+        "pattern": re.compile(r'https://uptime\.betterstack\.com/api/v1/heartbeat/[A-Za-z0-9]{16,}'),
+        "severity": "HIGH"
+    },
+    {
+        "id": "hardcoded-fleet-secret-default",
+        "name": "Hardcoded Fleet Secret/2FA Default",
+        "pattern": re.compile(r'(?i)(?:CF_SECRET_KEY|FLEET_2FA_PASSWORD)\s*[,:=]\s*[\'"][^\'"\s]{8,}[\'"]'),
+        "severity": "CRITICAL"
     }
 ]
 
