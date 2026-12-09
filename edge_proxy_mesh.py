@@ -25,6 +25,20 @@ CF_EDGE_PROXIES = [
     "https://restore-agy.aaaai.workers.dev/api/fleet-proxy"
 ]
 
+OVERFLOW_EDGE_PROXIES = [
+    "https://znbbaozpevurvbfkxakz.supabase.co/functions/v1/fleet-proxy",
+]
+
+
+def get_overflow_edge_proxies():
+    """Returns configured non-CF overflow edge proxies (Supabase Edge + EXTRA_EDGE_PROXIES)."""
+    extra = [u.strip() for u in os.getenv("EXTRA_EDGE_PROXIES", "").split(",") if u.strip().startswith("https://")]
+    out = list(OVERFLOW_EDGE_PROXIES)
+    for u in extra:
+        if u not in out:
+            out.append(u)
+    return out
+
 def get_node_for_account(account_index: int = 1) -> str:
     """Returns a deterministic edge proxy node URL for the given account index."""
     idx = max(0, int(account_index) - 1)
@@ -124,11 +138,14 @@ async def edge_fetch(
         return 0, "no_edge_proxies"
 
     start_idx = (max(1, int(account_index or 1)) - 1) % total_nodes
-    max_tries = min(3, total_nodes)
+    candidates = [CF_EDGE_PROXIES[(start_idx + offset) % total_nodes] for offset in range(min(2, total_nodes))]
+    for ov in get_overflow_edge_proxies():
+        if ov not in candidates:
+            candidates.append(ov)
+    max_tries = len(candidates)
     last_err = "proxy_unreachable"
 
-    for attempt in range(max_tries):
-        node_url = CF_EDGE_PROXIES[(start_idx + attempt) % total_nodes]
+    for attempt, node_url in enumerate(candidates):
         try:
             async with session.post(
                 node_url,
@@ -136,7 +153,7 @@ async def edge_fetch(
                 headers=proxy_headers,
                 timeout=aiohttp.ClientTimeout(total=float(timeout)),
             ) as resp:
-                if resp.status in (502, 503, 504, 520, 521, 522, 523, 524) and attempt + 1 < max_tries:
+                if resp.status in (429, 502, 503, 504, 520, 521, 522, 523, 524) and attempt + 1 < max_tries:
                     last_err = f"HTTP {resp.status}"
                     await asyncio.sleep(0.35)
                     continue
