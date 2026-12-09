@@ -237,6 +237,8 @@ def build_tokens_summary(tokens_map: dict) -> dict:
         ("AVE", ("avedrop_init_data", "avedrop_bot_init_data")),
         ("HR", ("harvestrally_init_data", "harvestrallybot_init_data")),
         ("MX", ("mexoearn_init_data", "mexoearni_bot_init_data")),
+        ("LAB", ("labrador_init_data", "labradoradventuresbot_init_data")),
+        ("DOM", ("dungeonofminers_init_data", "dungeonofminersbot_init_data")),
     )
     for uid, tok in tokens_map.items():
         if not isinstance(tok, dict):
