@@ -239,6 +239,7 @@ def build_tokens_summary(tokens_map: dict) -> dict:
         ("MX", ("mexoearn_init_data", "mexoearni_bot_init_data")),
         ("LAB", ("labrador_init_data", "labradoradventuresbot_init_data")),
         ("DOM", ("dungeonofminers_init_data", "dungeonofminersbot_init_data")),
+        ("ZQN", ("zorqan_init_data", "zorqanbot_init_data")),
     )
     for uid, tok in tokens_map.items():
         if not isinstance(tok, dict):
