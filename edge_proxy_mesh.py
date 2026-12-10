@@ -29,6 +29,20 @@ OVERFLOW_EDGE_PROXIES = [
     "https://znbbaozpevurvbfkxakz.supabase.co/functions/v1/fleet-proxy",
 ]
 
+# Per-node 429 / error-1027 cooldown map so exhausted CF workers fail over immediately
+# to Supabase Edge `fleet-proxy` without burning retry latency on every call.
+_EDGE_COOLDOWN_UNTIL: Dict[str, float] = {}
+_EDGE_COOLDOWN_SEC = 300.0
+
+
+def _is_edge_cooled_down(url: str, now_ts: Optional[float] = None) -> bool:
+    t = now_ts if now_ts is not None else time.time()
+    return float(_EDGE_COOLDOWN_UNTIL.get(url) or 0.0) > t
+
+
+def _mark_edge_cooled_down(url: str, duration_sec: float = _EDGE_COOLDOWN_SEC) -> None:
+    _EDGE_COOLDOWN_UNTIL[url] = time.time() + max(30.0, float(duration_sec or _EDGE_COOLDOWN_SEC))
+
 
 def get_overflow_edge_proxies():
     """Returns configured non-CF overflow edge proxies (Supabase Edge + EXTRA_EDGE_PROXIES)."""
@@ -57,14 +71,12 @@ def edge_request(
     Executes an HTTP request via the Cloudflare Edge Mesh Proxy.
     If the edge proxy fails or times out, optionally falls back to direct request.
     """
-    node_url = get_node_for_account(account_index)
     payload = {
         "url": url,
         "method": method.upper(),
         "headers": headers or {},
-        "data": data
+        "data": data,
     }
-    
     sec = os.getenv("SECRET_KEY", "").strip() or os.getenv("CF_SECRET_KEY", "").strip()
     proxy_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
@@ -72,23 +84,38 @@ def edge_request(
     if sec:
         proxy_headers["Authorization"] = f"Bearer {sec}"
 
-    try:
-        resp = requests.post(node_url, json=payload, headers=proxy_headers, timeout=timeout)
-        if resp.status_code == 200:
-            res_data = resp.json()
-            if res_data.get("ok"):
-                synthetic = requests.Response()
-                synthetic.status_code = res_data.get("status", 200)
-                synthetic.headers.update(res_data.get("headers", {}))
-                raw_content = res_data.get("data", "")
-                if isinstance(raw_content, (dict, list)):
-                    synthetic._content = json.dumps(raw_content).encode("utf-8")
-                else:
-                    synthetic._content = str(raw_content).encode("utf-8")
-                synthetic.encoding = "utf-8"
-                return synthetic
-    except Exception:
-        pass
+    now_ts = time.time()
+    start_idx = (max(1, int(account_index or 1)) - 1) % max(1, len(CF_EDGE_PROXIES))
+    rotated_cf = [CF_EDGE_PROXIES[(start_idx + off) % len(CF_EDGE_PROXIES)] for off in range(len(CF_EDGE_PROXIES))]
+    warm_cf = [u for u in rotated_cf if not _is_edge_cooled_down(u, now_ts)]
+    candidates = warm_cf[:2] + [ov for ov in get_overflow_edge_proxies() if ov not in warm_cf[:2]]
+    if not warm_cf:
+        # All CF workers temporarily on 429 cooldown; still keep rotated CF fallback after overflow
+        for u in rotated_cf[:1]:
+            if u not in candidates:
+                candidates.append(u)
+
+    for c_url in candidates:
+        try:
+            resp = requests.post(c_url, json=payload, headers=proxy_headers, timeout=timeout)
+            if resp.status_code == 429:
+                _mark_edge_cooled_down(c_url)
+                continue
+            if resp.status_code == 200:
+                res_data = resp.json()
+                if res_data.get("ok"):
+                    synthetic = requests.Response()
+                    synthetic.status_code = res_data.get("status", 200)
+                    synthetic.headers.update(res_data.get("headers", {}))
+                    raw_content = res_data.get("data", "")
+                    if isinstance(raw_content, (dict, list)):
+                        synthetic._content = json.dumps(raw_content).encode("utf-8")
+                    else:
+                        synthetic._content = str(raw_content).encode("utf-8")
+                    synthetic.encoding = "utf-8"
+                    return synthetic
+        except Exception:
+            pass
 
     if fallback_direct:
         return requests.request(
@@ -137,11 +164,18 @@ async def edge_fetch(
     if total_nodes == 0:
         return 0, "no_edge_proxies"
 
+    now_ts = time.time()
     start_idx = (max(1, int(account_index or 1)) - 1) % total_nodes
-    candidates = [CF_EDGE_PROXIES[(start_idx + offset) % total_nodes] for offset in range(min(2, total_nodes))]
+    rotated_cf = [CF_EDGE_PROXIES[(start_idx + offset) % total_nodes] for offset in range(total_nodes)]
+    warm_cf = [u for u in rotated_cf if not _is_edge_cooled_down(u, now_ts)]
+    candidates = warm_cf[:2]
     for ov in get_overflow_edge_proxies():
         if ov not in candidates:
             candidates.append(ov)
+    if not warm_cf:
+        for u in rotated_cf[:1]:
+            if u not in candidates:
+                candidates.append(u)
     max_tries = len(candidates)
     last_err = "proxy_unreachable"
 
@@ -153,9 +187,14 @@ async def edge_fetch(
                 headers=proxy_headers,
                 timeout=aiohttp.ClientTimeout(total=float(timeout)),
             ) as resp:
-                if resp.status in (429, 502, 503, 504, 520, 521, 522, 523, 524) and attempt + 1 < max_tries:
+                if resp.status == 429:
+                    _mark_edge_cooled_down(node_url)
+                    last_err = "HTTP 429"
+                    if attempt + 1 < max_tries:
+                        continue
+                if resp.status in (502, 503, 504, 520, 521, 522, 523, 524) and attempt + 1 < max_tries:
                     last_err = f"HTTP {resp.status}"
-                    await asyncio.sleep(0.35)
+                    await asyncio.sleep(0.25)
                     continue
                 try:
                     env_data = await resp.json(content_type=None)
