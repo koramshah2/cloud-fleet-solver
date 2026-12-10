@@ -191,7 +191,7 @@ def build_accounts_slim(accounts: list) -> list:
             "has_sentinel": s_ok,
             "has_backup": b_ok,
             "miniapp_tokens_synced": bool(
-                a.get("miniapp_tokens_synced") or a.get("chickenland_init_data") or a.get("pepegram_init_data") or a.get("moovalley_init_data")
+                a.get("miniapp_tokens_synced") or a.get("chickenland_init_data") or a.get("moovalley_init_data") or a.get("vomomtaydoi_init_data") or a.get("winminerpro_init_data")
             ),
         })
     slim.sort(key=lambda x: int(x.get("index") or 999))
@@ -223,7 +223,6 @@ def build_tokens_summary(tokens_map: dict) -> dict:
     if not isinstance(tokens_map, dict):
         return summary
     pool_specs = (
-        ("PEP", ("pepegram_init_data", "pepe_init_data")),
         ("CHK", ("chickenland_init_data", "chicken_init_data")),
         ("MOO", ("moovalley_init_data", "moo_init_data")),
         ("NAU", ("nautilus_init_data", "nautilusmine_init_data")),
@@ -241,6 +240,8 @@ def build_tokens_summary(tokens_map: dict) -> dict:
         ("DOM", ("dungeonofminers_init_data", "dungeonofminersbot_init_data")),
         ("ZQN", ("zorqan_init_data", "zorqanbot_init_data")),
         ("LAY", ("layrun_init_data", "layrunbot_init_data")),
+        ("VOM", ("vomomtaydoi_init_data", "vomomtaydoibot_init_data")),
+        ("WIN", ("winminerpro_init_data", "winminerpro_bot_init_data")),
     )
     for uid, tok in tokens_map.items():
         if not isinstance(tok, dict):
