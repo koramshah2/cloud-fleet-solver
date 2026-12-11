@@ -225,6 +225,11 @@ async def edge_fetch(
                     return int(resp.status or 502), raw_txt
 
                 if isinstance(env_data, dict) and ("status" in env_data or "ok" in env_data):
+                    if resp.status == 403 and env_data.get("ok") is False and "allowlist" in str(env_data.get("error") or "").lower():
+                        _mark_edge_cooled_down(node_url)
+                        last_err = str(env_data.get("error") or "not_allowlisted")
+                        if attempt + 1 < max_tries:
+                            continue
                     up_status = int(env_data.get("status") or resp.status or 502)
                     up_data = env_data.get("data")
                     if isinstance(up_data, (dict, list)):
