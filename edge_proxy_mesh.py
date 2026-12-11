@@ -250,3 +250,69 @@ async def edge_fetch(
                 continue
 
     return 0, f"edge_fetch_failed:{last_err}"
+
+
+async def edge_api_request(
+    session: Any,
+    method: str,
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    data: Any = None,
+    *,
+    use_edge_proxy: bool = True,
+    proxy_url: Optional[str] = None,
+    account_index: int = 1,
+    timeout: float = 18.0,
+    retries: int = 3,
+    retry_statuses: Tuple[int, ...] = (0, 429, 500, 502, 503, 504),
+) -> Tuple[int, str]:
+    """Unified async HTTP request (sticky proxy / edge_fetch / direct) with transient retries."""
+    import aiohttp
+
+    m_up = (method or "GET").upper()
+    hdrs = dict(headers or {})
+    max_attempts = 1 if ("/withdraw" in str(url).lower() and m_up != "GET") else max(1, int(retries or 1))
+    last_st, last_raw = 0, "unknown"
+
+    for attempt in range(max_attempts):
+        if proxy_url:
+            try:
+                kw: Dict[str, Any] = {
+                    "headers": hdrs,
+                    "proxy": proxy_url,
+                    "timeout": aiohttp.ClientTimeout(total=float(timeout)),
+                }
+                if m_up in ("POST", "PUT", "PATCH") and data is not None:
+                    kw["json"] = data
+                async with session.request(m_up, url, **kw) as resp:
+                    last_st, last_raw = int(resp.status), await resp.text()
+            except Exception as exc:
+                last_st, last_raw = 0, f"proxy_error:{type(exc).__name__}:{exc}"
+        elif use_edge_proxy:
+            last_st, last_raw = await edge_fetch(
+                session,
+                m_up,
+                url,
+                headers=hdrs,
+                data=data if (m_up in ("POST", "PUT", "PATCH") and data is not None) else None,
+                account_index=account_index,
+                timeout=float(timeout),
+            )
+        else:
+            try:
+                kw = {
+                    "headers": hdrs,
+                    "timeout": aiohttp.ClientTimeout(total=float(timeout)),
+                }
+                if m_up in ("POST", "PUT", "PATCH") and data is not None:
+                    kw["json"] = data
+                async with session.request(m_up, url, **kw) as resp:
+                    last_st, last_raw = int(resp.status), await resp.text()
+            except Exception as exc:
+                last_st, last_raw = 0, f"{type(exc).__name__}:{exc}"
+
+        if last_st not in retry_statuses or attempt >= max_attempts - 1:
+            return last_st, last_raw
+        await asyncio.sleep(random.uniform(0.45, 1.05) * (attempt + 1))
+
+    return last_st, last_raw
