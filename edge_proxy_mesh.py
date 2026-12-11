@@ -17,12 +17,12 @@ import asyncio
 import requests
 from typing import Dict, Any, Optional, Tuple
 
+# 4 Dedicated Data-Plane Cloudflare Workers (Node 4 `agorameet` is strictly isolated for Control Plane webhooks & dashboards)
 CF_EDGE_PROXIES = [
-    "https://restore-agy.agorameet.workers.dev/api/fleet-proxy",
     "https://restore-agy.aaa-bot.workers.dev/api/fleet-proxy",
     "https://restore-agy.aaaai2.workers.dev/api/fleet-proxy",
     "https://restore-agy.aaa222.workers.dev/api/fleet-proxy",
-    "https://restore-agy.aaaai.workers.dev/api/fleet-proxy"
+    "https://restore-agy.aaaai.workers.dev/api/fleet-proxy",
 ]
 
 OVERFLOW_EDGE_PROXIES = [
@@ -52,6 +52,24 @@ def get_overflow_edge_proxies():
         if u not in out:
             out.append(u)
     return out
+
+
+def get_edge_candidates(account_index: int = 1, max_cf: int = 3) -> list[str]:
+    """Returns rotated Data-Plane CF candidates skipping 429-cooled nodes, followed by overflow proxies."""
+    now_ts = time.time()
+    n_cf = max(1, len(CF_EDGE_PROXIES))
+    start_idx = (max(1, int(account_index or 1)) - 1) % n_cf
+    rotated = [CF_EDGE_PROXIES[(start_idx + off) % n_cf] for off in range(n_cf)]
+    warm = [u for u in rotated if not _is_edge_cooled_down(u, now_ts)]
+    candidates = list(warm[:max(1, int(max_cf or 2))])
+    for ov in get_overflow_edge_proxies():
+        if ov not in candidates:
+            candidates.append(ov)
+    if not warm:
+        for u in rotated[:1]:
+            if u not in candidates:
+                candidates.append(u)
+    return candidates
 
 def get_node_for_account(account_index: int = 1) -> str:
     """Returns a deterministic edge proxy node URL for the given account index."""
