@@ -190,6 +190,7 @@ async def edge_fetch(
     data: Any = None,
     account_index: int = 1,
     timeout: float = 15.0,
+    resp_headers_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, str]:
     """Async CF Edge mesh HTTP proxy fetch with Master IP Shield (zero direct VM fallback)."""
     import aiohttp
@@ -262,6 +263,11 @@ async def edge_fetch(
                         if attempt + 1 < max_tries:
                             continue
                     up_status = int(env_data.get("status") or resp.status or 502)
+                    if isinstance(resp_headers_out, dict):
+                        if isinstance(env_data.get("headers"), dict):
+                            resp_headers_out.update(env_data["headers"])
+                        if isinstance(env_data.get("set_cookies"), list):
+                            resp_headers_out["set_cookies"] = env_data["set_cookies"]
                     up_data = env_data.get("data")
                     if isinstance(up_data, (dict, list)):
                         return up_status, json.dumps(up_data)
@@ -296,6 +302,7 @@ async def edge_api_request(
     timeout: float = 18.0,
     retries: int = 3,
     retry_statuses: Tuple[int, ...] = (0, 429, 500, 502, 503, 504),
+    resp_headers_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, str]:
     """Unified async HTTP request (sticky proxy / edge_fetch / direct) with transient retries."""
     import aiohttp
@@ -317,6 +324,11 @@ async def edge_api_request(
                     kw["json"] = data
                 async with session.request(m_up, url, **kw) as resp:
                     last_st, last_raw = int(resp.status), await resp.text()
+                    if isinstance(resp_headers_out, dict):
+                        resp_headers_out.update({k.lower(): v for k, v in resp.headers.items()})
+                        sc = resp.headers.getall("Set-Cookie", [])
+                        if sc:
+                            resp_headers_out["set_cookies"] = list(sc)
             except Exception as exc:
                 last_st, last_raw = 0, f"proxy_error:{type(exc).__name__}:{exc}"
         elif use_edge_proxy:
@@ -328,6 +340,7 @@ async def edge_api_request(
                 data=data if (m_up in ("POST", "PUT", "PATCH") and data is not None) else None,
                 account_index=account_index,
                 timeout=float(timeout),
+                resp_headers_out=resp_headers_out,
             )
         else:
             try:
@@ -339,6 +352,11 @@ async def edge_api_request(
                     kw["json"] = data
                 async with session.request(m_up, url, **kw) as resp:
                     last_st, last_raw = int(resp.status), await resp.text()
+                    if isinstance(resp_headers_out, dict):
+                        resp_headers_out.update({k.lower(): v for k, v in resp.headers.items()})
+                        sc = resp.headers.getall("Set-Cookie", [])
+                        if sc:
+                            resp_headers_out["set_cookies"] = list(sc)
             except Exception as exc:
                 last_st, last_raw = 0, f"{type(exc).__name__}:{exc}"
 
