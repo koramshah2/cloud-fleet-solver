@@ -29,10 +29,38 @@ OVERFLOW_EDGE_PROXIES = [
     "https://znbbaozpevurvbfkxakz.supabase.co/functions/v1/fleet-proxy",
 ]
 
-# Per-node 429 / error-1027 cooldown map so exhausted CF workers fail over immediately
-# to Supabase Edge `fleet-proxy` without burning retry latency on every call.
+# Per-node 429 / error-1027 cooldown map (30m cooldown prevents re-hammering exhausted 100k/day CF workers
+# every few minutes) so traffic fails over cleanly to Supabase Edge & Deno Deploy `fleet-proxy`.
 _EDGE_COOLDOWN_UNTIL: Dict[str, float] = {}
-_EDGE_COOLDOWN_SEC = 300.0
+_EDGE_COOLDOWN_SEC = 1800.0
+_DENO_OVERFLOW_CACHE: Dict[str, Any] = {"ts": 0.0, "urls": []}
+
+
+def _discover_deno_overflow_proxies() -> list[str]:
+    """Discovers Deno Deploy endpoints only when `/api/fleet-proxy` is actually live on them."""
+    now_ts = time.time()
+    if (now_ts - float(_DENO_OVERFLOW_CACHE.get("ts") or 0.0)) < 300.0:
+        return list(_DENO_OVERFLOW_CACHE.get("urls") or [])
+    discovered: list[str] = []
+    for env_k, default_u in (
+        ("DENO_DEPLOY_URL_1", "https://my-agy-fleet-deno.aaa222.deno.net"),
+        ("DENO_DEPLOY_URL_2", "https://my-agy-fleet-deno2.aaasupporta.deno.net"),
+    ):
+        base = (os.getenv(env_k) or default_u).strip().rstrip("/")
+        if not base.startswith("https://"):
+            continue
+        try:
+            r = requests.get(base, timeout=3.0)
+            if r.status_code == 200:
+                body = r.json()
+                eps = (body.get("endpoints") or {}) if isinstance(body, dict) else {}
+                if "fleet_proxy" in eps or "fleet_proxy_sequence" in eps:
+                    discovered.append(f"{base}/api/fleet-proxy")
+        except Exception:
+            pass
+    _DENO_OVERFLOW_CACHE["ts"] = now_ts
+    _DENO_OVERFLOW_CACHE["urls"] = discovered
+    return list(discovered)
 
 
 def _is_edge_cooled_down(url: str, now_ts: Optional[float] = None) -> bool:
@@ -45,23 +73,26 @@ def _mark_edge_cooled_down(url: str, duration_sec: float = _EDGE_COOLDOWN_SEC) -
 
 
 def get_overflow_edge_proxies():
-    """Returns configured non-CF overflow edge proxies (Supabase Edge + EXTRA_EDGE_PROXIES)."""
+    """Returns configured non-CF overflow edge proxies (Supabase Edge + live Deno Deploy + EXTRA_EDGE_PROXIES)."""
     extra = [u.strip() for u in os.getenv("EXTRA_EDGE_PROXIES", "").split(",") if u.strip().startswith("https://")]
     out = list(OVERFLOW_EDGE_PROXIES)
+    for du in _discover_deno_overflow_proxies():
+        if du not in out:
+            out.append(du)
     for u in extra:
         if u not in out:
             out.append(u)
     return out
 
 
-def get_edge_candidates(account_index: int = 1, max_cf: int = 3) -> list[str]:
-    """Returns rotated Data-Plane CF candidates skipping 429-cooled nodes, followed by overflow proxies."""
+def get_edge_candidates(account_index: int = 1, max_cf: int = 1) -> list[str]:
+    """Returns 1 rotated warm Data-Plane CF candidate + non-CF overflow proxies to conserve CF 100k/day quota."""
     now_ts = time.time()
     n_cf = max(1, len(CF_EDGE_PROXIES))
     start_idx = (max(1, int(account_index or 1)) - 1) % n_cf
     rotated = [CF_EDGE_PROXIES[(start_idx + off) % n_cf] for off in range(n_cf)]
     warm = [u for u in rotated if not _is_edge_cooled_down(u, now_ts)]
-    candidates = list(warm[:max(1, int(max_cf or 2))])
+    candidates = list(warm[:max(1, int(max_cf or 1))])
     for ov in get_overflow_edge_proxies():
         if ov not in candidates:
             candidates.append(ov)
@@ -106,7 +137,7 @@ def edge_request(
     start_idx = (max(1, int(account_index or 1)) - 1) % max(1, len(CF_EDGE_PROXIES))
     rotated_cf = [CF_EDGE_PROXIES[(start_idx + off) % len(CF_EDGE_PROXIES)] for off in range(len(CF_EDGE_PROXIES))]
     warm_cf = [u for u in rotated_cf if not _is_edge_cooled_down(u, now_ts)]
-    candidates = warm_cf[:2] + [ov for ov in get_overflow_edge_proxies() if ov not in warm_cf[:2]]
+    candidates = warm_cf[:1] + [ov for ov in get_overflow_edge_proxies() if ov not in warm_cf[:1]]
     if not warm_cf:
         # All CF workers temporarily on 429 cooldown; still keep rotated CF fallback after overflow
         for u in rotated_cf[:1]:
@@ -186,7 +217,7 @@ async def edge_fetch(
     start_idx = (max(1, int(account_index or 1)) - 1) % total_nodes
     rotated_cf = [CF_EDGE_PROXIES[(start_idx + offset) % total_nodes] for offset in range(total_nodes)]
     warm_cf = [u for u in rotated_cf if not _is_edge_cooled_down(u, now_ts)]
-    candidates = warm_cf[:2]
+    candidates = warm_cf[:1]
     for ov in get_overflow_edge_proxies():
         if ov not in candidates:
             candidates.append(ov)
