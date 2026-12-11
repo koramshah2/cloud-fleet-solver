@@ -191,7 +191,7 @@ def build_accounts_slim(accounts: list) -> list:
             "has_sentinel": s_ok,
             "has_backup": b_ok,
             "miniapp_tokens_synced": bool(
-                a.get("miniapp_tokens_synced") or a.get("chickenland_init_data") or a.get("moovalley_init_data") or a.get("vomomtaydoi_init_data") or a.get("winminerpro_init_data")
+                a.get("miniapp_tokens_synced") or a.get("chickenland_init_data") or a.get("moovalley_init_data") or a.get("vomomtaydoi_init_data") or a.get("winminerpro_init_data") or a.get("holderminer_init_data")
             ),
         })
     slim.sort(key=lambda x: int(x.get("index") or 999))
@@ -242,6 +242,7 @@ def build_tokens_summary(tokens_map: dict) -> dict:
         ("LAY", ("layrun_init_data", "layrunbot_init_data")),
         ("VOM", ("vomomtaydoi_init_data", "vomomtaydoibot_init_data")),
         ("WIN", ("winminerpro_init_data", "winminerpro_bot_init_data")),
+        ("HLM", ("holderminer_init_data", "holderminer_bot_init_data")),
     )
     for uid, tok in tokens_map.items():
         if not isinstance(tok, dict):
