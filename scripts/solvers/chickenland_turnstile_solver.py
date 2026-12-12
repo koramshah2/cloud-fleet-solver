@@ -325,18 +325,34 @@ def unlock(miner, uid: str, idx) -> dict:
     cap = (miner.rpc("/api/captcha", {}) or {}).get("result") or {}
     if cap.get("done"):
         return {"idx": idx, "status": "already_human"}
+    if cap.get("kind") not in ("turnstile", "pick"):
+        return {"idx": idx, "status": "unexpected_kind", "kind": cap.get("kind")}
+
     if cap.get("kind") == "pick":
-        print(f"[{idx}] pick challenge -> solving in-browser")
+        # Try the real Turnstile token first - `/api/human {token}` is the only
+        # payload the current backend accepts; the pick fallback is a dead end.
+        sk = sitekey_for(miner)
+        print(f"[{idx}] pick mode -> trying Turnstile token first (sitekey={sk})")
+        token = solve_token_via_api(sk) or asyncio.run(solve_token_via_browser(sk))
+        if token:
+            res = miner.rpc("/api/human", {"token": token}) or {}
+            if res.get("ok"):
+                time.sleep(random.uniform(1.0, 1.8))
+                welcome = miner.claim_welcome() or {}
+                final = ((miner.get_profile() or {}).get("result") or {}).get("user") or {}
+                return {"idx": idx, "status": "unlocked" if final.get("human") else "pending",
+                        "human": bool(final.get("human")), "welcome": bool(final.get("welcome")),
+                        "welcome_ok": welcome.get("ok"), "coins": final.get("coins")}
+            desc = res.get("description") or "unknown"
+            print(f"[{idx}]   token rejected ({desc}); falling back to in-page pick")
         ok, msg = asyncio.run(solve_pick_via_browser())
-        print(f"[{idx}]   {msg}")
+        print(f"[{idx}]   in-page pick: {msg}")
         time.sleep(random.uniform(1.0, 1.8))
         final = ((miner.get_profile() or {}).get("result") or {}).get("user") or {}
         if final.get("human"):
             w = miner.claim_welcome() or {}
             return {"idx": idx, "status": "unlocked", "human": True, "coins": final.get("coins"), "welcome_ok": w.get("ok")}
         return {"idx": idx, "status": "pick_failed", "detail": msg}
-    if cap.get("kind") != "turnstile":
-        return {"idx": idx, "status": "unexpected_kind", "kind": cap.get("kind")}
 
     sk = sitekey_for(miner)
     print(f"[{idx}] sitekey={sk} -> acquiring Turnstile token")
