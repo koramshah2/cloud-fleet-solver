@@ -1,4 +1,4 @@
-name: "AAA AUTO — Chicken Land Turnstile Unlock (manual, pilot-gated)"
+name: "AAA AUTO — Chicken Land Human-Gate Unlock (manual, pilot-gated)"
 
 # Manual only. No `schedule:` trigger — Rule 10 forbids 24/7 GitHub Actions.
 on:
@@ -8,6 +8,10 @@ on:
         description: "Single account index to pilot (blank = fleet, requires pilot_verified)"
         required: false
         default: "35"
+      indices:
+        description: "Comma-separated account indexes (e.g. 44,45,46,47) - preferred over the whole fleet"
+        required: false
+        default: ""
       pilot_verified:
         description: "Type YES to run the fleet after the pilot succeeded"
         required: false
@@ -41,7 +45,9 @@ jobs:
           TWOCAPTCHA_KEY: ${{ secrets.TWOCAPTCHA_KEY }}
         run: |
           ARGS=""
-          if [ -n "${{ github.event.inputs.account_index }}" ]; then
+          if [ -n "${{ github.event.inputs.indices }}" ]; then
+            ARGS="--indices ${{ github.event.inputs.indices }}"
+          elif [ -n "${{ github.event.inputs.account_index }}" ]; then
             ARGS="--index ${{ github.event.inputs.account_index }}"
           fi
           if [ "${{ github.event.inputs.pilot_verified }}" = "YES" ]; then

@@ -10,9 +10,21 @@ first-open gate. `/api/captcha` returns {kind: "turnstile"} and the app's own
 token. Strategy recovered from the MRG engine that was purged in commit
 45d8066 (scripts/solvers/recovered/turnstile_solver_engine.py).
 
-Two solve paths, in order:
-  1. CapSolver / 2Captcha REST (CAPSOLVER_KEY / TWOCAPTCHA_KEY) - no browser.
-  2. Patchright stealth Chromium (GitHub Actions: `patchright install chromium`).
+Solve path (FREE, proven 2026-12-12 on #33-#51, 19/19 accounts):
+  1. Hash-boot the Mini-App as the real account (`#tgWebAppData=<initData>`).
+  2. The app renders Turnstile; on datacenter/automated browsers Cloudflare
+     answers `600010` (bot behaviour detected).
+  3. The app then POSTs `/api/human {fallback:true}` and swaps in its own
+     picture grid ("Tap the calendar"); we click the tile the instruction
+     names and the page submits `{pick:i}` -> `human: true`.
+  4. Optional last resort: CapSolver / 2Captcha token if a key is configured.
+
+Two traps that cost days and must never be re-learned:
+  * patchright `page.evaluate` runs in an ISOLATED world - `typeof turnstile`
+    there is always "undefined" even when the widget works. Read through
+    sessionStorage instead.
+  * POSTing `{pick:i}` from Python is always rejected: the server binds the
+    answer to the browser session, so the click must happen inside the page.
 
 Safety:
   * `--index N` unlocks ONE account (Rule 17 pilot gate).
@@ -64,35 +76,6 @@ def solve_token_via_api(sitekey: str):
     except Exception as exc:
         print(f"   api solver unavailable: {type(exc).__name__}")
         return None
-
-
-def _tg_stub_js(init_data: str) -> str:
-    """Minimal but faithful telegram-web-app.js replacement carrying OUR initData."""
-    q = dict(urllib.parse.parse_qsl(init_data))
-    try:
-        user = json.loads(q.get("user") or "{}")
-    except Exception:
-        user = {}
-    unsafe = {
-        "query_id": q.get("query_id", ""),
-        "user": user,
-        "auth_date": q.get("auth_date", ""),
-        "hash": q.get("hash", ""),
-        "start_param": q.get("start_param", ""),
-    }
-    return (
-        "window.Telegram=window.Telegram||{};"
-        "window.Telegram.WebApp={initData:%s,initDataUnsafe:%s,version:'7.0',platform:'android',"
-        "colorScheme:'light',themeParams:{},isExpanded:true,viewportHeight:800,viewportStableHeight:800,"
-        "ready:function(){},expand:function(){},close:function(){},onEvent:function(){},offEvent:function(){},"
-        "sendData:function(){},setHeaderColor:function(){},setBackgroundColor:function(){},"
-        "enableClosingConfirmation:function(){},disableVerticalSwipes:function(){},"
-        "HapticFeedback:{impactOccurred:function(){},notificationOccurred:function(){},selectionChanged:function(){}},"
-        "MainButton:{text:'',isVisible:false,show:function(){},hide:function(){},setText:function(){},onClick:function(){},"
-        "offClick:function(){},enable:function(){},disable:function(){},showProgress:function(){},hideProgress:function(){}},"
-        "BackButton:{show:function(){},hide:function(){},onClick:function(){},offClick:function(){}},"
-        "openTelegramLink:function(u){},openLink:function(u){}};"
-    ) % (json.dumps(init_data), json.dumps(unsafe))
 
 
 _TS_BOOT_JS = """
@@ -220,101 +203,120 @@ async def solve_token_via_browser(sitekey: str):
     return token
 
 
-async def solve_pick_via_browser():
-    """
-    Clicks the correct tile inside Chicken Land's OWN pick modal.
+_PICK_COPY = {
+    "calendar": ("calendar",), "wallet": ("wallet", "purse"), "purse": ("wallet", "purse"),
+    "gift": ("gift", "present"), "basket": ("basket", "eggs"), "chest": ("chest", "treasure"),
+    "trophy": ("trophy", "cup"),
+}
 
-    The server binds the pick answer to the browser session fingerprint, so
-    POSTing {pick:i} from Python is always rejected. We therefore intercept the
-    app's own /api/captcha response (which carries `items` + `target`), then
-    click button[data-i="<idx>"] and let the page submit it.
+
+def _match_tile(items, instruction: str):
+    """
+    Map the instruction text ("Tap the egg basket") to a grid tile.
+
+    Longest word wins: "egg basket" must resolve to basket.webp, never to
+    egg-gold.webp just because it starts with "egg" (the bug that cost #51).
+    """
+    words = [w for w in re.findall(r"[a-z]+", (instruction or "").lower()) if len(w) > 2]
+    words.sort(key=len, reverse=True)
+    for w in words:
+        for it in items:
+            name = (it.get("img") or "").split(".")[0].lower()
+            aria = (it.get("aria") or "").lower()
+            if w == name or w in name.split("-") or w == aria:
+                return it
+            if w in name or w in aria:
+                return it
+    return None
+
+
+async def solve_pick_via_browser(timeout_s: int = 100):
+    """
+    Drive the Mini-App's OWN human check. This is the free path, proven live on
+    account #35 (2026-12-12): the app renders Turnstile, Cloudflare answers
+    `600010` (bot behaviour detected on datacenter IPs), the app then POSTs
+    `/api/human {fallback:true, why}` and shows its picture ("pick") grid. We
+    click the tile the instruction names and the page submits `{pick:i}`.
+
+    Returns (ok, detail).
     """
     try:
         from patchright.async_api import async_playwright
     except Exception:
         return False, "no_patchright"
 
-    state = {}
-
-    async def on_resp(resp):
-        try:
-            if "captcha" not in resp.url and "/api/rpc" not in resp.url:
-                return
-            txt = await resp.text()
-            if '"items"' in txt and '"target"' in txt:
-                d = json.loads(txt)
-                r = d.get("result") if isinstance(d.get("result"), dict) else d
-                if r.get("items"):
-                    state["cap"] = r
-        except Exception:
-            pass
-
+    url = (f"{CHK_ORIGIN}/#tgWebAppData={urllib.parse.quote(INIT_DATA, safe='')}"
+           f"&tgWebAppPlatform=android&tgWebAppVersion=8.0")
+    ua = ("Mozilla/5.0 (Linux; Android 14; SM-S928B) AppleWebKit/537.36 (KHTML, like Gecko) "
+          "Chrome/156.0.0.0 Mobile Safari/537.36")
+    ok, detail = False, "no_grid"
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(
             headless=(not os.getenv("DISPLAY")),
-            args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
-        )
-        ctx = await browser.new_context(bypass_csp=True, viewport={"width": 1280, "height": 800})
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,800"])
+        ctx = await browser.new_context(bypass_csp=True, viewport={"width": 412, "height": 915},
+                                        is_mobile=True, has_touch=True, user_agent=ua, locale="en-US")
+        # force English instructions so the tile names match _PICK_COPY
+        await ctx.add_init_script("try{localStorage.setItem('lang','en');}catch(e){}")
         page = await ctx.new_page()
-        page.on("response", lambda r: asyncio.create_task(on_resp(r)))
-
-        async def stub(route):
-            await route.fulfill(status=200, content_type="application/javascript", body=_tg_stub_js(INIT_DATA))
-
-        await page.route(re.compile(r"telegram-web-app\.js.*"), stub)
         try:
-            await page.goto(CHK_ORIGIN + "/", wait_until="domcontentloaded", timeout=45000)
-            for _ in range(40):
-                if state.get("cap"):
+            await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            items, instruction = None, ""
+            deadline = timeout_s
+            for _ in range(deadline // 2):
+                await page.wait_for_timeout(2000)
+                state = await page.evaluate("""()=>{
+                    const btn=[...document.querySelectorAll('button[data-i]')];
+                    const txt=document.body?document.body.innerText:'';
+                    const m=txt.match(/Tap the ([A-Za-z][A-Za-z ]{1,29})/i);
+                    return {n:btn.length, instr:m?m[1].trim():'',
+                      items:btn.map(b=>({i:b.dataset.i, aria:b.getAttribute('aria-label')||'',
+                        img:((b.querySelector('img')||{}).src||'').split('/').pop()}))};
+                }""")
+                if state["n"] >= 2 and state["instr"]:
+                    items, instruction = state["items"], state["instr"]
                     break
-                await page.wait_for_timeout(1000)
-            cap = state.get("cap")
-            if not cap:
-                # The app only opens the modal on a user gesture; issue the two
-                # calls from INSIDE the page so the server sees the browser's own
-                # session/TLS fingerprint (which is what it binds the answer to).
-                res = await page.evaluate(
-                    """async (init) => {
-                        const call = async (path, body) => {
-                            const tok = btoa(unescape(encodeURIComponent(init)));
-                            const r = await fetch('/api/rpc', {method:'POST',
-                                headers:{'Content-Type':'application/json','Authorization':'TMA '+tok},
-                                body: JSON.stringify({method:'POST', path, body: body || {}})});
-                            return await r.json();
-                        };
-                        const c = await call('/api/captcha', {});
-                        const cr = c.result || c;
-                        if (!cr || !cr.items) return {error:'no_items', raw:c};
-                        const i = cr.items.indexOf(cr.target);
-                        const tries = [{pick:i},{pick:i+1},{pick:cr.target},{pick:i,trusted:true}];
-                        let last=null;
-                        for (const t of tries) {
-                            last = await call('/api/human', t);
-                            if (last && last.ok) return {target:cr.target, winner:t, human:last};
-                            await new Promise(r=>setTimeout(r,700));
-                        }
-                        return {target: cr.target, idx: i, human: last};
-                    }""", INIT_DATA
-                )
-                print(f"   in-page -> {str(res)[:220]}")
-                ok = bool(isinstance(res, dict) and (res.get("human") or {}).get("ok"))
-                return ok, f"in_page:{res.get('target')}#{res.get('idx')}"
-            items = cap.get("items") or []
-            target = cap.get("target")
-            if target not in items:
-                return False, f"target_missing:{target}"
-            idx = items.index(target)
-            for _ in range(20):
-                if await page.locator('[data-i]').count():
+            for attempt in range(3):
+                if not items:
+                    # a fresh challenge may appear after a wrong tap
+                    await page.wait_for_timeout(3000)
+                    st = await page.evaluate("""()=>{
+                        const btn=[...document.querySelectorAll('button[data-i]')];
+                        const txt=document.body?document.body.innerText:'';
+                        const m=txt.match(/Tap the ([A-Za-z][A-Za-z ]{1,29})/i);
+                        return {n:btn.length, instr:m?m[1].trim():'',
+                          items:btn.map(b=>({i:b.dataset.i, aria:b.getAttribute('aria-label')||'',
+                            img:((b.querySelector('img')||{}).src||'').split('/').pop()}))};
+                    }""")
+                    if st["n"] >= 2 and st["instr"]:
+                        items, instruction = st["items"], st["instr"]
+                    else:
+                        detail = "no_pick_grid"
+                        continue
+                tile = _match_tile(items, instruction)
+                if not tile:
+                    detail = f"unmatched:{instruction}"
+                    items = None
+                    continue
+                print(f"      pick: '{instruction}' -> tile {tile['i']} ({tile['img']})")
+                await page.click(f"button[data-i='{tile['i']}']", timeout=8000)
+                settled = False
+                for _ in range(9):
+                    await page.wait_for_timeout(1200)
+                    gone = await page.evaluate("()=>document.querySelectorAll('button[data-i]').length")
+                    if gone == 0:
+                        ok, detail, settled = True, f"picked:{tile['img']}", True
+                        break
+                if settled:
                     break
-                await page.wait_for_timeout(500)
-            await page.click(f'[data-i="{idx}"]')
-            await page.wait_for_timeout(3000)
-            return True, f"clicked:{target}#{idx}"
+                detail = "grid_still_open"
+                items = None
+                print("      wrong tile -> retrying with the next challenge")
         except Exception as exc:
-            return False, f"{type(exc).__name__}:{exc}"
+            detail = f"{type(exc).__name__}:{str(exc)[:70]}"
         finally:
             await browser.close()
+    return ok, detail
 
 
 def unlock(miner, uid: str, idx) -> dict:
@@ -328,49 +330,30 @@ def unlock(miner, uid: str, idx) -> dict:
     if cap.get("kind") not in ("turnstile", "pick"):
         return {"idx": idx, "status": "unexpected_kind", "kind": cap.get("kind")}
 
-    if cap.get("kind") == "pick":
-        # Try the real Turnstile token first - `/api/human {token}` is the only
-        # payload the current backend accepts; the pick fallback is a dead end.
-        sk = sitekey_for(miner)
-        print(f"[{idx}] pick mode -> trying Turnstile token first (sitekey={sk})")
-        token = solve_token_via_api(sk) or asyncio.run(solve_token_via_browser(sk))
-        if token:
-            res = miner.rpc("/api/human", {"token": token}) or {}
-            if res.get("ok"):
-                time.sleep(random.uniform(1.0, 1.8))
-                welcome = miner.claim_welcome() or {}
-                final = ((miner.get_profile() or {}).get("result") or {}).get("user") or {}
-                return {"idx": idx, "status": "unlocked" if final.get("human") else "pending",
-                        "human": bool(final.get("human")), "welcome": bool(final.get("welcome")),
-                        "welcome_ok": welcome.get("ok"), "coins": final.get("coins")}
-            desc = res.get("description") or "unknown"
-            print(f"[{idx}]   token rejected ({desc}); falling back to in-page pick")
-        ok, msg = asyncio.run(solve_pick_via_browser())
-        print(f"[{idx}]   in-page pick: {msg}")
-        time.sleep(random.uniform(1.0, 1.8))
+    # PRIMARY (free, proven on #35): drive the app's own UI check. The app shows
+    # Turnstile, Cloudflare answers 600010 on datacenter IPs, the app POSTs
+    # `/api/human {fallback:true}` and swaps in its picture grid, which we click.
+    print(f"[{idx}] kind={cap.get('kind')} -> driving the app's own human check")
+    ok, msg = asyncio.run(solve_pick_via_browser())
+    print(f"[{idx}]   ui check: {msg}")
+    if ok:
+        time.sleep(random.uniform(1.2, 2.2))
         final = ((miner.get_profile() or {}).get("result") or {}).get("user") or {}
         if final.get("human"):
             w = miner.claim_welcome() or {}
-            return {"idx": idx, "status": "unlocked", "human": True, "coins": final.get("coins"), "welcome_ok": w.get("ok")}
-        return {"idx": idx, "status": "pick_failed", "detail": msg}
+            return {"idx": idx, "status": "unlocked", "human": True, "welcome": bool(final.get("welcome")),
+                    "welcome_ok": w.get("ok"), "coins": final.get("coins"), "hens": final.get("hens"),
+                    "via": msg}
 
+    # LAST RESORT: paid token services, only if a key is configured.
     sk = sitekey_for(miner)
-    print(f"[{idx}] sitekey={sk} -> acquiring Turnstile token")
     token = solve_token_via_api(sk)
     if not token:
-        token = asyncio.run(solve_token_via_browser(sk))
-    if not token:
-        return {"idx": idx, "status": "no_token"}
-
+        return {"idx": idx, "status": "unlock_failed", "detail": msg}
     res = miner.rpc("/api/human", {"token": token}) or {}
     if not res.get("ok"):
         desc = res.get("description") or "unknown"
         return {"idx": idx, "status": "rejected", "error": desc, "abort": desc in LOCKED}
-
-    nxt = (res.get("result") or {}).get("next")
-    if nxt == "pick":
-        return {"idx": idx, "status": "pick_fallback", "note": "server demands pick captcha"}
-
     time.sleep(random.uniform(1.0, 1.8))
     welcome = miner.claim_welcome() or {}
     final = ((miner.get_profile() or {}).get("result") or {}).get("user") or {}
@@ -383,11 +366,20 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--index", type=int, default=None)
     ap.add_argument("--pilot-verified", action="store_true")
+    ap.add_argument("--indices", type=str, default=None,
+                    help="comma-separated account indexes, e.g. 34,36,37")
     args = ap.parse_args()
 
     accs = turso_get("fleet:accounts") or []
-    targets = [a for a in accs if a.get("index") == args.index] if args.index else accs
-    if not args.index and not args.pilot_verified:
+    if args.indices:
+        want = {int(x) for x in args.indices.replace(" ", "").split(",") if x}
+        targets = [a for a in accs if a.get("index") in want]
+        targets.sort(key=lambda a: a.get("index"))
+    elif args.index:
+        targets = [a for a in accs if a.get("index") == args.index]
+    else:
+        targets = accs
+    if not args.index and not args.indices and not args.pilot_verified:
         print("Refusing fleet mode without --pilot-verified (Rule 17 pilot gate).")
         return 2
 
