@@ -1,0 +1,40 @@
+name: "AAA AUTO — Chicken Land Turnstile Engine Variants (manual)"
+
+# Manual only. No `schedule:` trigger — Rule 10 forbids 24/7 GitHub Actions.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "all | plain | warm | chrome"
+        required: false
+        default: "all"
+
+jobs:
+  variants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Xvfb + Patchright + Playwright + real Chrome
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgbm-dev fonts-liberation
+          pip install --upgrade pip
+          pip install patchright playwright requests python-dotenv
+          patchright install --with-deps chromium
+          python -m playwright install chromium
+          wget -q -O /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb || true
+          sudo apt-get install -y /tmp/chrome.deb || echo "real chrome install failed (non-fatal)"
+
+      - name: Probe engine variants
+        env:
+          TURSO_DB_URL: ${{ secrets.TURSO_DB_URL }}
+          TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+        run: |
+          xvfb-run -a --server-args="-screen 0 1280x800x24" \
+            python scripts/maintenance/chk_variant_probe2.py "${{ github.event.inputs.mode }}"
