@@ -249,6 +249,8 @@ def build_tokens_summary(tokens_map: dict) -> dict:
         ("PP", ("pixelpond_init_data", "pixelpond_bot_init_data")),
         ("PM", ("pixelmon_init_data", "pixelmongame_bot_init_data")),
         ("MB", ("moonbirds_init_data", "moon_birdsbot_init_data")),
+        ("BLZ", ("bluzo_init_data", "bluzo_game_bot_init_data")),
+        ("GDI", ("goldenisland_init_data", "goldenislandy_bot_init_data")),
     )
     for uid, tok in tokens_map.items():
         if not isinstance(tok, dict):
