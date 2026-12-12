@@ -244,6 +244,11 @@ def build_tokens_summary(tokens_map: dict) -> dict:
         ("WIN", ("winminerpro_init_data", "winminerpro_bot_init_data")),
         ("HLM", ("holderminer_init_data", "holderminer_bot_init_data")),
         ("SF", ("snowfall_init_data", "snowfallai_init_data")),
+        # M368 bots added to app.py/health but missed here, so `fleet:tokens_summary`
+        # (the projection every audit/alert reads) was silently blind to them.
+        ("PP", ("pixelpond_init_data", "pixelpond_bot_init_data")),
+        ("PM", ("pixelmon_init_data", "pixelmongame_bot_init_data")),
+        ("MB", ("moonbirds_init_data", "moon_birdsbot_init_data")),
     )
     for uid, tok in tokens_map.items():
         if not isinstance(tok, dict):
