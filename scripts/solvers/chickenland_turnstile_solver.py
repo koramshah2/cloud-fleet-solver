@@ -95,56 +95,129 @@ def _tg_stub_js(init_data: str) -> str:
     ) % (json.dumps(init_data), json.dumps(unsafe))
 
 
+_TS_BOOT_JS = """
+(function(){
+  var SK = %(sk)s;
+  function tx(k,v){ try{ sessionStorage.setItem(k, typeof v==='string'?v:JSON.stringify(v)); }catch(e){} }
+  function render(){
+    if(!window.turnstile || typeof window.turnstile.render!=='function'){ return setTimeout(render,300); }
+    if(window.__aaaRendered) return;
+    window.__aaaRendered = 1;
+    var d = document.getElementById('aaats');
+    if(!d){ d = document.createElement('div'); d.id='aaats';
+      d.style.cssText='position:fixed;bottom:8px;left:8px;z-index:2147483647;width:300px;height:66px;background:#fff';
+      document.body.appendChild(d); }
+    try{
+      window.__aaaWid = window.turnstile.render('#aaats', {sitekey: SK, theme:'light',
+        callback: function(t){ tx('aaa_token', t); },
+        'error-callback': function(e){ tx('aaa_err', String(e)); },
+        'timeout-callback': function(){ tx('aaa_to','1'); }});
+      var r = document.getElementById('aaats').getBoundingClientRect();
+      tx('aaa_rect', {x:Math.round(r.x), y:Math.round(r.y), w:Math.round(r.width), h:Math.round(r.height)});
+      tx('aaa_stage','rendered');
+    }catch(e){ tx('aaa_err','THROW:'+((e&&e.message)||e)); }
+  }
+  function inject(){
+    if(!document.body){ return setTimeout(inject,200); }
+    if(!window.__aaaScripted){
+      window.__aaaScripted = 1;
+      var s = document.createElement('script');
+      s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      s.async = true;
+      document.head.appendChild(s);
+      tx('aaa_stage','script_injected');
+    }
+    render();
+  }
+  setInterval(function(){
+    try{
+      var r = (window.turnstile && window.turnstile.getResponse) ? String(window.turnstile.getResponse() || '') : '';
+      tx('aaa_len', String(r.length));
+      if(r.length > 20) tx('aaa_token', r);
+    }catch(e){}
+  }, 900);
+  if(document.readyState === 'loading'){ document.addEventListener('DOMContentLoaded', inject); } else { inject(); }
+})();
+"""
+
+
 async def solve_token_via_browser(sitekey: str):
     """
-    Recovered MRG strategy (engine line ~494): boot the Mini-App via
-    `#tgWebAppData=<urlencoded initData>` so it authenticates WITHOUT any SDK
-    stub, then let the app open its own captcha modal and render Turnstile in
-    its real context. We simply capture the /api/human token it sends.
+    Boot the REAL Mini-App via `#tgWebAppData=<urlencoded initData>` so it
+    authenticates with no SDK stub, then render Turnstile INSIDE that page from
+    the main world (Cloudflare binds the token to the sitekey's hostname, so the
+    widget must live on the app origin).
+
+    Critical facts proven on the runner/sandbox (2026-12-12):
+      * patchright `page.evaluate` runs in an ISOLATED world - it cannot see
+        `window.Turnstile`; all readings must travel through sessionStorage.
+      * `context.add_init_script` DOES work, and runs in the main world.
+      * Cloudflare answers 600010 ("bot behavior detected") on datacenter IPs
+        instead of issuing a token; we click the challenge frame to help it.
     """
     try:
         from patchright.async_api import async_playwright
     except Exception:
         print("   patchright not installed"); return None
 
-    captured = {}
+    boot_js = _TS_BOOT_JS % {"sk": json.dumps(sitekey)}
+    url = (f"{CHK_ORIGIN}/#tgWebAppData={urllib.parse.quote(INIT_DATA, safe='')}"
+           f"&tgWebAppPlatform=android&tgWebAppVersion=8.0")
+    ua = ("Mozilla/5.0 (Linux; Android 14; SM-S928B) AppleWebKit/537.36 (KHTML, like Gecko) "
+          "Chrome/141.0.0.0 Mobile Safari/537.36")
 
-    async def on_req(req):
-        try:
-            if req.method != "POST": return
-            pd = req.post_data or ""
-            if "/api/human" in pd and '"token"' in pd:
-                m = re.search(r'"token"\s*:\s*"([^"]+)"', pd)
-                if m: captured["token"] = m.group(1)
-        except Exception:
-            pass
-
-    url = f"{CHK_ORIGIN}/#tgWebAppData={urllib.parse.quote(INIT_DATA, safe='')}"
+    token = None
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=(not os.getenv("DISPLAY")),
-            args=["--no-sandbox", "--disable-blink-features=AutomationControlled"])
-        ctx = await browser.new_context(bypass_csp=True, viewport={"width": 1280, "height": 800})
-        await ctx.add_init_script(_tg_stub_js(INIT_DATA))
+        browser = await pw.chromium.launch(
+            headless=(not os.getenv("DISPLAY")),
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,800"])
+        ctx = await browser.new_context(bypass_csp=True, viewport={"width": 412, "height": 915},
+                                        is_mobile=True, has_touch=True, user_agent=ua, locale="en-US")
+        await ctx.add_init_script(boot_js)
         page = await ctx.new_page()
-        page.on("request", lambda r: asyncio.create_task(on_req(r)))
+        page.on("request", lambda r: print(f"   POST {r.url[-38:]}") if r.method == "POST" and "/api/" in r.url else None)
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-            await page.wait_for_timeout(random.randint(2500, 4000))
-            st = await page.evaluate("()=>{try{return {td:!!(window.Telegram&&window.Telegram.WebApp),init:((window.Telegram&&Telegram.WebApp&&Telegram.WebApp.initData)||'').length,ts:typeof window.turnstile};}catch(e){return {err:String(e)};}}")
-            print(f"   boot -> {st}")
-            for _ in range(60):
-                if captured.get("token"): break
-                if _ % 10 == 0:
-                    print(f"   waiting turnstile={await page.evaluate('()=>typeof window.turnstile')}")
+            for i in range(75):
                 await page.wait_for_timeout(1000)
+                st = await page.evaluate("""()=>({
+                    stage: sessionStorage.getItem('aaa_stage'),
+                    len: sessionStorage.getItem('aaa_len'),
+                    tok: sessionStorage.getItem('aaa_token'),
+                    err: sessionStorage.getItem('aaa_err'),
+                    rect: sessionStorage.getItem('aaa_rect')
+                })""")
+                if st.get("tok"):
+                    token = st["tok"]; print(f"   widget token: {token[:22]}..."); break
+                if st.get("err"):
+                    print(f"   widget error: {st['err']}"); break
+                if i % 10 == 0:
+                    print(f"   t={i}s stage={st.get('stage')} respLen={st.get('len')} err={st.get('err')}")
+                # help the challenge: click its frame + the widget box
+                if i % 6 == 5:
+                    for f in page.frames:
+                        if "challenges.cloudflare.com" not in f.url:
+                            continue
+                        try:
+                            await f.locator("body").first.click(force=True, timeout=1200)
+                        except Exception:
+                            pass
+                    try:
+                        if st.get("rect"):
+                            r = json.loads(st["rect"])
+                            for dx, dy in ((26, 32), (44, 30), (150, 32)):
+                                await page.mouse.move(r["x"] + dx - 6, r["y"] + dy - 6, steps=4)
+                                await page.mouse.click(r["x"] + dx, r["y"] + dy)
+                                await page.wait_for_timeout(220)
+                    except Exception:
+                        pass
         except Exception as exc:
             print(f"   browser error: {type(exc).__name__}: {exc}")
         finally:
             await browser.close()
 
-    tok = captured.get("token")
-    print(f"   captured token: {str(tok)[:22]}")
-    return tok
+    print(f"   captured token: {str(token)[:22]}")
+    return token
 
 
 async def solve_pick_via_browser():
