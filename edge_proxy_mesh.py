@@ -45,6 +45,8 @@ _EDGE_QUOTA_STATE: Dict[str, Any] = {
     "day": "",
     "counts": {},
     "pending": {},
+    "host_counts": {},
+    "host_pending": {},
     "last_sync_ts": 0.0,
     "cooldown_dirty": False,
     "syncing": False,
@@ -130,16 +132,19 @@ def _sync_edge_quota_turso(force: bool = False) -> None:
             _EDGE_QUOTA_STATE["day"] = day
             _EDGE_QUOTA_STATE["counts"] = {}
             _EDGE_QUOTA_STATE["pending"] = {}
+            _EDGE_QUOTA_STATE["host_counts"] = {}
+            _EDGE_QUOTA_STATE["host_pending"] = {}
             _EDGE_QUOTA_STATE["last_sync_ts"] = 0.0
         if _EDGE_QUOTA_STATE["syncing"]:
             return
-        dirty = bool(_EDGE_QUOTA_STATE["pending"]) or bool(_EDGE_QUOTA_STATE["cooldown_dirty"])
+        dirty = bool(_EDGE_QUOTA_STATE["pending"]) or bool(_EDGE_QUOTA_STATE["host_pending"]) or bool(_EDGE_QUOTA_STATE["cooldown_dirty"])
         if not force and (now_ts - float(_EDGE_QUOTA_STATE["last_sync_ts"] or 0.0)) < 60.0:
             return
         if not force and not dirty and float(_EDGE_QUOTA_STATE["last_sync_ts"] or 0.0) > 0.0 and (now_ts - float(_EDGE_QUOTA_STATE["last_sync_ts"])) < 60.0:
             return
         _EDGE_QUOTA_STATE["syncing"] = True
         pending_snap = dict(_EDGE_QUOTA_STATE["pending"])
+        host_pending_snap = dict(_EDGE_QUOTA_STATE["host_pending"])
         cd_dirty = bool(_EDGE_QUOTA_STATE["cooldown_dirty"])
         local_cd = dict(_EDGE_COOLDOWN_UNTIL)
 
@@ -183,6 +188,24 @@ def _sync_edge_quota_turso(force: bool = False) -> None:
             except Exception:
                 pass
 
+        h_key = f"fleet:edge_hosts:{day}"
+        merged_hosts: Dict[str, int] = {}
+        if host_pending_snap:
+            try:
+                raw_h = turso_get(h_key)
+                if raw_h:
+                    parsed_h = json.loads(raw_h) if isinstance(raw_h, str) else raw_h
+                    if isinstance(parsed_h, dict):
+                        merged_hosts = {str(k): int(v or 0) for k, v in parsed_h.items() if isinstance(k, str)}
+            except Exception:
+                pass
+            for h, delta in host_pending_snap.items():
+                merged_hosts[h] = int(merged_hosts.get(h, 0) or 0) + int(delta or 0)
+            try:
+                turso_set(h_key, merged_hosts)
+            except Exception:
+                pass
+
         with _EDGE_QUOTA_LOCK:
             if _EDGE_QUOTA_STATE["day"] == day:
                 for u, synced_d in pending_snap.items():
@@ -195,6 +218,16 @@ def _sync_edge_quota_turso(force: bool = False) -> None:
                 for u, mc in merged_counts.items():
                     unflushed = int(_EDGE_QUOTA_STATE["pending"].get(u, 0) or 0)
                     _EDGE_QUOTA_STATE["counts"][u] = max(int(_EDGE_QUOTA_STATE["counts"].get(u, 0) or 0), mc + unflushed)
+                for h, synced_hd in host_pending_snap.items():
+                    cur_hp = int(_EDGE_QUOTA_STATE["host_pending"].get(h, 0) or 0)
+                    rem_h = max(0, cur_hp - int(synced_hd or 0))
+                    if rem_h:
+                        _EDGE_QUOTA_STATE["host_pending"][h] = rem_h
+                    else:
+                        _EDGE_QUOTA_STATE["host_pending"].pop(h, None)
+                for h, mhc in merged_hosts.items():
+                    unflushed_h = int(_EDGE_QUOTA_STATE["host_pending"].get(h, 0) or 0)
+                    _EDGE_QUOTA_STATE["host_counts"][h] = max(int(_EDGE_QUOTA_STATE["host_counts"].get(h, 0) or 0), mhc + unflushed_h)
             for u, exp in remote_cd.items():
                 if exp > float(_EDGE_COOLDOWN_UNTIL.get(u) or 0.0):
                     _EDGE_COOLDOWN_UNTIL[u] = exp
@@ -217,6 +250,8 @@ def _maybe_schedule_turso_sync() -> None:
             _EDGE_QUOTA_STATE["day"] = day
             _EDGE_QUOTA_STATE["counts"] = {}
             _EDGE_QUOTA_STATE["pending"] = {}
+            _EDGE_QUOTA_STATE["host_counts"] = {}
+            _EDGE_QUOTA_STATE["host_pending"] = {}
             _EDGE_QUOTA_STATE["last_sync_ts"] = 0.0
         if _EDGE_QUOTA_STATE["syncing"] or (now_ts - float(_EDGE_QUOTA_STATE["last_sync_ts"] or 0.0)) < 60.0:
             return
@@ -227,11 +262,12 @@ def _maybe_schedule_turso_sync() -> None:
         pass
 
 
-def _record_edge_request(url: str, weight: int = 1) -> None:
-    """Records dispatched proxy requests locally and batches flushes to Turso every 60s."""
+def _record_edge_request(url: str, weight: int = 1, target_host: str = "") -> None:
+    """Records dispatched proxy requests & target hosts locally and batches flushes to Turso every 60s."""
     u = str(url or "").strip()
     if not u:
         return
+    h = str(target_host or "").strip().lower()
     day = _utc_day_str()
     inc = max(1, int(weight or 1))
     with _EDGE_QUOTA_LOCK:
@@ -239,9 +275,14 @@ def _record_edge_request(url: str, weight: int = 1) -> None:
             _EDGE_QUOTA_STATE["day"] = day
             _EDGE_QUOTA_STATE["counts"] = {}
             _EDGE_QUOTA_STATE["pending"] = {}
+            _EDGE_QUOTA_STATE["host_counts"] = {}
+            _EDGE_QUOTA_STATE["host_pending"] = {}
             _EDGE_QUOTA_STATE["last_sync_ts"] = 0.0
         _EDGE_QUOTA_STATE["counts"][u] = int(_EDGE_QUOTA_STATE["counts"].get(u, 0) or 0) + inc
         _EDGE_QUOTA_STATE["pending"][u] = int(_EDGE_QUOTA_STATE["pending"].get(u, 0) or 0) + inc
+        if h:
+            _EDGE_QUOTA_STATE["host_counts"][h] = int(_EDGE_QUOTA_STATE["host_counts"].get(h, 0) or 0) + inc
+            _EDGE_QUOTA_STATE["host_pending"][h] = int(_EDGE_QUOTA_STATE["host_pending"].get(h, 0) or 0) + inc
     _maybe_schedule_turso_sync()
 
 
@@ -425,6 +466,7 @@ def get_edge_quota_report() -> Dict[str, Any]:
             all_nodes.append(u)
     with _EDGE_QUOTA_LOCK:
         counts_snap = dict(_EDGE_QUOTA_STATE["counts"]) if _EDGE_QUOTA_STATE["day"] == day else {}
+        host_counts_snap = dict(_EDGE_QUOTA_STATE["host_counts"]) if _EDGE_QUOTA_STATE["day"] == day else {}
     nodes_out: Dict[str, Any] = {}
     total_used = 0
     for u in all_nodes:
@@ -439,7 +481,7 @@ def get_edge_quota_report() -> Dict[str, Any]:
             "utilization_pct": round((used / float(budget)) * 100.0, 2),
             "cooled_down_sec": round(cd_rem, 1),
         }
-    return {"day": day, "total_requests": total_used, "node_count": len(all_nodes), "nodes": nodes_out}
+    return {"day": day, "total_requests": total_used, "node_count": len(all_nodes), "nodes": nodes_out, "hosts": host_counts_snap}
 
 def edge_request(
     url: str,
@@ -472,7 +514,7 @@ def edge_request(
 
     for c_url in candidates:
         try:
-            _record_edge_request(c_url)
+            _record_edge_request(c_url, target_host=target_host)
             resp = requests.post(c_url, json=payload, headers=proxy_headers, timeout=timeout)
             if resp.status_code == 429:
                 _mark_edge_cooled_down(c_url)
@@ -550,7 +592,7 @@ async def edge_fetch(
 
     for attempt, node_url in enumerate(candidates):
         try:
-            _record_edge_request(node_url)
+            _record_edge_request(node_url, target_host=target_host)
             async with session.post(
                 node_url,
                 json=payload,
