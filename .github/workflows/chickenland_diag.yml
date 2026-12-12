@@ -1,0 +1,38 @@
+name: "AAA AUTO — Chicken Land Turnstile Environment Diagnostic (manual)"
+
+# Manual only. No `schedule:` trigger — Rule 10 forbids 24/7 GitHub Actions.
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        description: "Free-form note (unused)"
+        required: false
+        default: "diag"
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Xvfb + Patchright stealth Chromium
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgbm-dev
+          pip install --upgrade pip
+          pip install patchright requests python-dotenv
+          patchright install --with-deps chromium
+
+      - name: Run diagnostic
+        env:
+          TURSO_DB_URL: ${{ secrets.TURSO_DB_URL }}
+          TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+          CHK_INIT_DATA: ${{ secrets.CHK_DIAG_INIT_DATA }}
+        run: |
+          xvfb-run -a --server-args="-screen 0 1280x800x24" \
+            python scripts/maintenance/diag_chickenland_runner.py
