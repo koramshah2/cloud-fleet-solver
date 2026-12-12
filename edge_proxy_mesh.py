@@ -14,8 +14,11 @@ import json
 import time
 import random
 import asyncio
+import datetime
+import threading
+import urllib.parse
 import requests
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple, List
 
 # 4 Dedicated Data-Plane Cloudflare Workers (Node 4 `agorameet` is strictly isolated for Control Plane webhooks & dashboards)
 CF_EDGE_PROXIES = [
@@ -33,7 +36,224 @@ OVERFLOW_EDGE_PROXIES = [
 # every few minutes) so traffic fails over cleanly to Supabase Edge & Deno Deploy `fleet-proxy`.
 _EDGE_COOLDOWN_UNTIL: Dict[str, float] = {}
 _EDGE_COOLDOWN_SEC = 1800.0
+_EDGE_HOST_COOLDOWN_UNTIL: Dict[Tuple[str, str], float] = {}
+_EDGE_HOST_COOLDOWN_SEC = 600.0
 _DENO_OVERFLOW_CACHE: Dict[str, Any] = {"ts": 0.0, "urls": []}
+
+_EDGE_QUOTA_LOCK = threading.Lock()
+_EDGE_QUOTA_STATE: Dict[str, Any] = {
+    "day": "",
+    "counts": {},
+    "pending": {},
+    "last_sync_ts": 0.0,
+    "cooldown_dirty": False,
+    "syncing": False,
+}
+
+
+def _extract_host(raw_url: str) -> str:
+    """Extracts lowercase hostname from a URL safely."""
+    try:
+        return (urllib.parse.urlparse(str(raw_url or "")).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def _normalize_proxy_url(raw_url: str) -> str:
+    """Normalizes a worker base URL or endpoint URL into `/api/fleet-proxy`."""
+    u = str(raw_url or "").strip().rstrip("/")
+    if not u.startswith("https://"):
+        return ""
+    if u.endswith("/api/fleet-proxy") or "/functions/v1/fleet-proxy" in u:
+        return u
+    if u.endswith("/api"):
+        return f"{u}/fleet-proxy"
+    return f"{u}/api/fleet-proxy"
+
+
+def get_cf_data_plane_proxies() -> List[str]:
+    """Returns active Data-Plane CF Workers including dynamic CF_WORKER_URL_6..20, excluding control plane."""
+    out: List[str] = []
+    raw_list: List[str] = list(CF_EDGE_PROXIES)
+    for idx in range(6, 21):
+        val = (os.getenv(f"CF_WORKER_URL_{idx}") or "").strip()
+        if val:
+            raw_list.append(val)
+    for val in (os.getenv("EXTRA_CF_EDGE_PROXIES") or "").split(","):
+        if val.strip():
+            raw_list.append(val.strip())
+    for cand in raw_list:
+        norm = _normalize_proxy_url(cand)
+        if not norm or "agorameet." in norm.lower():
+            continue
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
+def _provider_family(url: str) -> str:
+    """Classifies proxy URL by underlying cloud/ASN provider."""
+    host = _extract_host(url)
+    if host.endswith("workers.dev") or "workers.dev" in host:
+        return "cloudflare"
+    if host.endswith("deno.net") or host.endswith("deno.dev"):
+        return "deno"
+    if host.endswith("supabase.co"):
+        return "supabase"
+    return "other"
+
+
+def _provider_daily_budget(url: str) -> int:
+    """Returns conservative daily soft request budget to avoid exhausting any single free tier."""
+    fam = _provider_family(url)
+    if fam == "cloudflare":
+        return max(100, int(os.getenv("CF_DAILY_SOFT_BUDGET", "65000") or 65000))
+    if fam == "deno":
+        return max(100, int(os.getenv("DENO_DAILY_SOFT_BUDGET", "22000") or 22000))
+    if fam == "supabase":
+        return max(100, int(os.getenv("SUPABASE_DAILY_SOFT_BUDGET", "11000") or 11000))
+    return max(100, int(os.getenv("OTHER_EDGE_DAILY_SOFT_BUDGET", "20000") or 20000))
+
+
+def _utc_day_str() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def _sync_edge_quota_turso(force: bool = False) -> None:
+    """Batched 60s read/flush of per-node daily quota counts and 429 cooldowns to Turso LibSQL."""
+    if os.getenv("EDGE_QUOTA_TURSO_SYNC", "1").strip() in ("0", "false", "no"):
+        return
+    now_ts = time.time()
+    day = _utc_day_str()
+    with _EDGE_QUOTA_LOCK:
+        if _EDGE_QUOTA_STATE["day"] != day:
+            _EDGE_QUOTA_STATE["day"] = day
+            _EDGE_QUOTA_STATE["counts"] = {}
+            _EDGE_QUOTA_STATE["pending"] = {}
+            _EDGE_QUOTA_STATE["last_sync_ts"] = 0.0
+        if _EDGE_QUOTA_STATE["syncing"]:
+            return
+        dirty = bool(_EDGE_QUOTA_STATE["pending"]) or bool(_EDGE_QUOTA_STATE["cooldown_dirty"])
+        if not force and (now_ts - float(_EDGE_QUOTA_STATE["last_sync_ts"] or 0.0)) < 60.0:
+            return
+        if not force and not dirty and float(_EDGE_QUOTA_STATE["last_sync_ts"] or 0.0) > 0.0 and (now_ts - float(_EDGE_QUOTA_STATE["last_sync_ts"])) < 60.0:
+            return
+        _EDGE_QUOTA_STATE["syncing"] = True
+        pending_snap = dict(_EDGE_QUOTA_STATE["pending"])
+        cd_dirty = bool(_EDGE_QUOTA_STATE["cooldown_dirty"])
+        local_cd = dict(_EDGE_COOLDOWN_UNTIL)
+
+    try:
+        from turso_mesh import turso_get, turso_set
+        q_key = f"fleet:edge_quota:{day}"
+        remote_counts: Dict[str, int] = {}
+        try:
+            raw_q = turso_get(q_key)
+            if raw_q:
+                parsed_q = json.loads(raw_q) if isinstance(raw_q, str) else raw_q
+                if isinstance(parsed_q, dict):
+                    remote_counts = {str(k): int(v or 0) for k, v in parsed_q.items() if isinstance(k, str)}
+        except Exception:
+            pass
+
+        merged_counts = dict(remote_counts)
+        for u, delta in pending_snap.items():
+            merged_counts[u] = int(merged_counts.get(u, 0) or 0) + int(delta or 0)
+        if pending_snap:
+            try:
+                turso_set(q_key, merged_counts)
+            except Exception:
+                pass
+
+        remote_cd: Dict[str, float] = {}
+        try:
+            raw_cd = turso_get("fleet:edge_cooldowns")
+            if raw_cd:
+                parsed_cd = json.loads(raw_cd) if isinstance(raw_cd, str) else raw_cd
+                if isinstance(parsed_cd, dict):
+                    remote_cd = {str(k): float(v or 0.0) for k, v in parsed_cd.items() if float(v or 0.0) > now_ts}
+        except Exception:
+            pass
+        for u, exp in local_cd.items():
+            if float(exp or 0.0) > now_ts:
+                remote_cd[u] = max(float(remote_cd.get(u, 0.0) or 0.0), float(exp))
+        if cd_dirty:
+            try:
+                turso_set("fleet:edge_cooldowns", remote_cd)
+            except Exception:
+                pass
+
+        with _EDGE_QUOTA_LOCK:
+            if _EDGE_QUOTA_STATE["day"] == day:
+                for u, synced_d in pending_snap.items():
+                    cur_p = int(_EDGE_QUOTA_STATE["pending"].get(u, 0) or 0)
+                    rem = max(0, cur_p - int(synced_d or 0))
+                    if rem:
+                        _EDGE_QUOTA_STATE["pending"][u] = rem
+                    else:
+                        _EDGE_QUOTA_STATE["pending"].pop(u, None)
+                for u, mc in merged_counts.items():
+                    unflushed = int(_EDGE_QUOTA_STATE["pending"].get(u, 0) or 0)
+                    _EDGE_QUOTA_STATE["counts"][u] = max(int(_EDGE_QUOTA_STATE["counts"].get(u, 0) or 0), mc + unflushed)
+            for u, exp in remote_cd.items():
+                if exp > float(_EDGE_COOLDOWN_UNTIL.get(u) or 0.0):
+                    _EDGE_COOLDOWN_UNTIL[u] = exp
+            _EDGE_QUOTA_STATE["cooldown_dirty"] = False
+            _EDGE_QUOTA_STATE["last_sync_ts"] = time.time()
+    except Exception:
+        with _EDGE_QUOTA_LOCK:
+            _EDGE_QUOTA_STATE["last_sync_ts"] = time.time()
+    finally:
+        with _EDGE_QUOTA_LOCK:
+            _EDGE_QUOTA_STATE["syncing"] = False
+
+
+def _maybe_schedule_turso_sync() -> None:
+    """Triggers non-blocking background Turso sync when >= 60s elapsed."""
+    now_ts = time.time()
+    day = _utc_day_str()
+    with _EDGE_QUOTA_LOCK:
+        if _EDGE_QUOTA_STATE["day"] != day:
+            _EDGE_QUOTA_STATE["day"] = day
+            _EDGE_QUOTA_STATE["counts"] = {}
+            _EDGE_QUOTA_STATE["pending"] = {}
+            _EDGE_QUOTA_STATE["last_sync_ts"] = 0.0
+        if _EDGE_QUOTA_STATE["syncing"] or (now_ts - float(_EDGE_QUOTA_STATE["last_sync_ts"] or 0.0)) < 60.0:
+            return
+    try:
+        t = threading.Thread(target=_sync_edge_quota_turso, kwargs={"force": False}, daemon=True)
+        t.start()
+    except Exception:
+        pass
+
+
+def _record_edge_request(url: str, weight: int = 1) -> None:
+    """Records dispatched proxy requests locally and batches flushes to Turso every 60s."""
+    u = str(url or "").strip()
+    if not u:
+        return
+    day = _utc_day_str()
+    inc = max(1, int(weight or 1))
+    with _EDGE_QUOTA_LOCK:
+        if _EDGE_QUOTA_STATE["day"] != day:
+            _EDGE_QUOTA_STATE["day"] = day
+            _EDGE_QUOTA_STATE["counts"] = {}
+            _EDGE_QUOTA_STATE["pending"] = {}
+            _EDGE_QUOTA_STATE["last_sync_ts"] = 0.0
+        _EDGE_QUOTA_STATE["counts"][u] = int(_EDGE_QUOTA_STATE["counts"].get(u, 0) or 0) + inc
+        _EDGE_QUOTA_STATE["pending"][u] = int(_EDGE_QUOTA_STATE["pending"].get(u, 0) or 0) + inc
+    _maybe_schedule_turso_sync()
+
+
+def _get_edge_utilization(url: str) -> float:
+    """Returns today's utilization ratio (used / daily_soft_budget) for a proxy URL."""
+    day = _utc_day_str()
+    with _EDGE_QUOTA_LOCK:
+        if _EDGE_QUOTA_STATE["day"] != day:
+            used = 0
+        else:
+            used = int(_EDGE_QUOTA_STATE["counts"].get(url, 0) or 0)
+    return float(used) / float(_provider_daily_budget(url))
 
 
 def _discover_deno_overflow_proxies() -> list[str]:
@@ -42,10 +262,15 @@ def _discover_deno_overflow_proxies() -> list[str]:
     if (now_ts - float(_DENO_OVERFLOW_CACHE.get("ts") or 0.0)) < 300.0:
         return list(_DENO_OVERFLOW_CACHE.get("urls") or [])
     discovered: list[str] = []
-    for env_k, default_u in (
+    probe_pairs = [
         ("DENO_DEPLOY_URL_1", "https://my-agy-fleet-deno.aaa222.deno.net"),
         ("DENO_DEPLOY_URL_2", "https://my-agy-fleet-deno2.aaasupporta.deno.net"),
-    ):
+    ]
+    for i in range(3, 11):
+        val = (os.getenv(f"DENO_DEPLOY_URL_{i}") or "").strip()
+        if val:
+            probe_pairs.append((f"DENO_DEPLOY_URL_{i}", val))
+    for env_k, default_u in probe_pairs:
         base = (os.getenv(env_k) or default_u).strip().rstrip("/")
         if not base.startswith("https://"):
             continue
@@ -55,7 +280,9 @@ def _discover_deno_overflow_proxies() -> list[str]:
                 body = r.json()
                 eps = (body.get("endpoints") or {}) if isinstance(body, dict) else {}
                 if "fleet_proxy" in eps or "fleet_proxy_sequence" in eps:
-                    discovered.append(f"{base}/api/fleet-proxy")
+                    ep = f"{base}/api/fleet-proxy"
+                    if ep not in discovered:
+                        discovered.append(ep)
         except Exception:
             pass
     _DENO_OVERFLOW_CACHE["ts"] = now_ts
@@ -70,6 +297,21 @@ def _is_edge_cooled_down(url: str, now_ts: Optional[float] = None) -> bool:
 
 def _mark_edge_cooled_down(url: str, duration_sec: float = _EDGE_COOLDOWN_SEC) -> None:
     _EDGE_COOLDOWN_UNTIL[url] = time.time() + max(30.0, float(duration_sec or _EDGE_COOLDOWN_SEC))
+    with _EDGE_QUOTA_LOCK:
+        _EDGE_QUOTA_STATE["cooldown_dirty"] = True
+
+
+def _is_edge_host_cooled_down(url: str, target_host: Optional[str], now_ts: Optional[float] = None) -> bool:
+    if not target_host:
+        return False
+    t = now_ts if now_ts is not None else time.time()
+    return float(_EDGE_HOST_COOLDOWN_UNTIL.get((url, target_host.lower())) or 0.0) > t
+
+
+def _mark_edge_host_cooled_down(url: str, target_host: str, duration_sec: float = _EDGE_HOST_COOLDOWN_SEC) -> None:
+    if not url or not target_host:
+        return
+    _EDGE_HOST_COOLDOWN_UNTIL[(url, target_host.lower())] = time.time() + max(30.0, float(duration_sec or _EDGE_HOST_COOLDOWN_SEC))
 
 
 def get_overflow_edge_proxies():
@@ -80,32 +322,124 @@ def get_overflow_edge_proxies():
         if du not in out:
             out.append(du)
     for u in extra:
-        if u not in out:
-            out.append(u)
+        norm = _normalize_proxy_url(u) if not u.endswith("/fleet-proxy") else u
+        if norm and "agorameet." not in norm.lower() and norm not in out:
+            out.append(norm)
     return out
 
 
-def get_edge_candidates(account_index: int = 1, max_cf: int = 1) -> list[str]:
-    """Returns 1 rotated warm Data-Plane CF candidate + non-CF overflow proxies to conserve CF 100k/day quota."""
+def _build_weighted_proxy_ring(cf_nodes: List[str], overflow_nodes: List[str]) -> List[str]:
+    """Builds a deterministic multi-ASN Smooth Weighted Round-Robin ring (CF:4, Deno:2, Supabase:1, Other:2)."""
+    unique: List[str] = []
+    for u in list(cf_nodes or []) + list(overflow_nodes or []):
+        if u and u not in unique and "agorameet." not in u.lower():
+            unique.append(u)
+    if not unique:
+        return list(CF_EDGE_PROXIES)
+
+    weights: Dict[str, int] = {}
+    for u in unique:
+        fam = _provider_family(u)
+        if fam == "cloudflare":
+            weights[u] = 4
+        elif fam == "deno":
+            weights[u] = 2
+        elif fam == "supabase":
+            weights[u] = 1
+        else:
+            weights[u] = 2
+
+    total_w = sum(weights.values())
+    cur: Dict[str, int] = {u: 0 for u in unique}
+    ring: List[str] = []
+    for _ in range(total_w):
+        for u in unique:
+            cur[u] += weights[u]
+        best = max(unique, key=lambda n: (cur[n], -unique.index(n)))
+        cur[best] -= total_w
+        ring.append(best)
+    return ring
+
+
+def get_edge_candidates(account_index: int = 1, max_cf: int = 1, target_host: Optional[str] = None) -> list[str]:
+    """Returns sticky multi-ASN proxy followed by least-utilized cross-ASN failover and graceful overflow."""
+    _maybe_schedule_turso_sync()
     now_ts = time.time()
-    n_cf = max(1, len(CF_EDGE_PROXIES))
-    start_idx = (max(1, int(account_index or 1)) - 1) % n_cf
-    rotated = [CF_EDGE_PROXIES[(start_idx + off) % n_cf] for off in range(n_cf)]
-    warm = [u for u in rotated if not _is_edge_cooled_down(u, now_ts)]
-    candidates = list(warm[:max(1, int(max_cf or 1))])
-    for ov in get_overflow_edge_proxies():
-        if ov not in candidates:
-            candidates.append(ov)
-    if not warm:
-        for u in rotated[:1]:
-            if u not in candidates:
-                candidates.append(u)
-    return candidates
+    cf_nodes = get_cf_data_plane_proxies()
+    overflow_nodes = get_overflow_edge_proxies()
+    ring = _build_weighted_proxy_ring(cf_nodes, overflow_nodes)
+
+    unique_nodes: List[str] = []
+    for u in cf_nodes + overflow_nodes:
+        if u and u not in unique_nodes:
+            unique_nodes.append(u)
+    if not unique_nodes:
+        unique_nodes = list(CF_EDGE_PROXIES)
+
+    primary = ring[(max(1, int(account_index or 1)) - 1) % len(ring)]
+    primary_fam = _provider_family(primary)
+    node_pos = {u: idx for idx, u in enumerate(unique_nodes)}
+
+    candidates: List[str] = []
+    if not _is_edge_cooled_down(primary, now_ts) and not _is_edge_host_cooled_down(primary, target_host, now_ts) and _get_edge_utilization(primary) < 1.0:
+        candidates.append(primary)
+
+    healthy_under = [
+        u for u in unique_nodes
+        if u not in candidates
+        and not _is_edge_cooled_down(u, now_ts)
+        and not _is_edge_host_cooled_down(u, target_host, now_ts)
+        and _get_edge_utilization(u) < 1.0
+    ]
+    healthy_under.sort(key=lambda u: (0 if _provider_family(u) != primary_fam else 1, _get_edge_utilization(u), node_pos[u]))
+    candidates.extend(healthy_under)
+
+    over_budget_warm = [
+        u for u in unique_nodes
+        if u not in candidates
+        and not _is_edge_cooled_down(u, now_ts)
+        and not _is_edge_host_cooled_down(u, target_host, now_ts)
+    ]
+    over_budget_warm.sort(key=lambda u: (_get_edge_utilization(u), 0 if _provider_family(u) != primary_fam else 1, node_pos[u]))
+    candidates.extend(over_budget_warm)
+
+    cooled_tail = [u for u in unique_nodes if u not in candidates]
+    candidates.extend(cooled_tail)
+    return candidates or [primary]
+
 
 def get_node_for_account(account_index: int = 1) -> str:
-    """Returns a deterministic edge proxy node URL for the given account index."""
-    idx = max(0, int(account_index) - 1)
-    return CF_EDGE_PROXIES[idx % len(CF_EDGE_PROXIES)]
+    """Returns the sticky multi-ASN edge proxy node URL for the given account index."""
+    return get_edge_candidates(account_index)[0]
+
+
+def get_edge_quota_report() -> Dict[str, Any]:
+    """Returns per-node today's usage, soft daily budget, utilization percentage, and cooldown status."""
+    now_ts = time.time()
+    day = _utc_day_str()
+    cf_nodes = get_cf_data_plane_proxies()
+    overflow_nodes = get_overflow_edge_proxies()
+    all_nodes: List[str] = []
+    for u in cf_nodes + overflow_nodes:
+        if u not in all_nodes:
+            all_nodes.append(u)
+    with _EDGE_QUOTA_LOCK:
+        counts_snap = dict(_EDGE_QUOTA_STATE["counts"]) if _EDGE_QUOTA_STATE["day"] == day else {}
+    nodes_out: Dict[str, Any] = {}
+    total_used = 0
+    for u in all_nodes:
+        used = int(counts_snap.get(u, 0) or 0)
+        budget = _provider_daily_budget(u)
+        total_used += used
+        cd_rem = max(0.0, float(_EDGE_COOLDOWN_UNTIL.get(u) or 0.0) - now_ts)
+        nodes_out[u] = {
+            "family": _provider_family(u),
+            "used": used,
+            "budget": budget,
+            "utilization_pct": round((used / float(budget)) * 100.0, 2),
+            "cooled_down_sec": round(cd_rem, 1),
+        }
+    return {"day": day, "total_requests": total_used, "node_count": len(all_nodes), "nodes": nodes_out}
 
 def edge_request(
     url: str,
@@ -133,22 +467,18 @@ def edge_request(
     if sec:
         proxy_headers["Authorization"] = f"Bearer {sec}"
 
-    now_ts = time.time()
-    start_idx = (max(1, int(account_index or 1)) - 1) % max(1, len(CF_EDGE_PROXIES))
-    rotated_cf = [CF_EDGE_PROXIES[(start_idx + off) % len(CF_EDGE_PROXIES)] for off in range(len(CF_EDGE_PROXIES))]
-    warm_cf = [u for u in rotated_cf if not _is_edge_cooled_down(u, now_ts)]
-    candidates = warm_cf[:1] + [ov for ov in get_overflow_edge_proxies() if ov not in warm_cf[:1]]
-    if not warm_cf:
-        # All CF workers temporarily on 429 cooldown; still keep rotated CF fallback after overflow
-        for u in rotated_cf[:1]:
-            if u not in candidates:
-                candidates.append(u)
+    target_host = _extract_host(url)
+    candidates = get_edge_candidates(account_index, target_host=target_host)
 
     for c_url in candidates:
         try:
+            _record_edge_request(c_url)
             resp = requests.post(c_url, json=payload, headers=proxy_headers, timeout=timeout)
             if resp.status_code == 429:
                 _mark_edge_cooled_down(c_url)
+                continue
+            if resp.status_code == 403 and "allowlist" in (resp.text or "").lower():
+                _mark_edge_host_cooled_down(c_url, target_host)
                 continue
             if resp.status_code == 200:
                 res_data = resp.json()
@@ -210,27 +540,17 @@ async def edge_fetch(
         "data": data,
     }
 
-    total_nodes = len(CF_EDGE_PROXIES)
-    if total_nodes == 0:
+    target_host = _extract_host(url)
+    candidates = get_edge_candidates(account_index, target_host=target_host)
+    if not candidates:
         return 0, "no_edge_proxies"
 
-    now_ts = time.time()
-    start_idx = (max(1, int(account_index or 1)) - 1) % total_nodes
-    rotated_cf = [CF_EDGE_PROXIES[(start_idx + offset) % total_nodes] for offset in range(total_nodes)]
-    warm_cf = [u for u in rotated_cf if not _is_edge_cooled_down(u, now_ts)]
-    candidates = warm_cf[:1]
-    for ov in get_overflow_edge_proxies():
-        if ov not in candidates:
-            candidates.append(ov)
-    if not warm_cf:
-        for u in rotated_cf[:1]:
-            if u not in candidates:
-                candidates.append(u)
     max_tries = len(candidates)
     last_err = "proxy_unreachable"
 
     for attempt, node_url in enumerate(candidates):
         try:
+            _record_edge_request(node_url)
             async with session.post(
                 node_url,
                 json=payload,
@@ -258,7 +578,7 @@ async def edge_fetch(
 
                 if isinstance(env_data, dict) and ("status" in env_data or "ok" in env_data):
                     if resp.status == 403 and env_data.get("ok") is False and "allowlist" in str(env_data.get("error") or "").lower():
-                        _mark_edge_cooled_down(node_url)
+                        _mark_edge_host_cooled_down(node_url, target_host)
                         last_err = str(env_data.get("error") or "not_allowlisted")
                         if attempt + 1 < max_tries:
                             continue
