@@ -368,9 +368,10 @@ def turso_acquire_lock(lock_key: str, owner_id: str, ttl_seconds: int = 60) -> b
                 turso_execute("UPDATE kv_mesh SET updated_at = ? WHERE key = ?;", [now_ts, lock_key])
                 return True
             return False
-        # Insert fresh lock
-        ins = turso_execute("INSERT INTO kv_mesh (key, val, updated_at) VALUES (?, ?, ?);", [lock_key, owner_id, now_ts])
-        return ins is not None
+        # Insert fresh lock atomically without triggering UNIQUE constraint ERROR logs under contention
+        turso_execute("INSERT OR IGNORE INTO kv_mesh (key, val, updated_at) VALUES (?, ?, ?);", [lock_key, owner_id, now_ts])
+        chk = turso_execute("SELECT val FROM kv_mesh WHERE key = ? LIMIT 1;", [lock_key])
+        return bool(chk and len(chk) > 0 and len(chk[0]) > 0 and chk[0][0].get("value") == owner_id)
     except Exception as e:
         logger.debug(f"Lock acquire note for {lock_key}: {e}")
         return False
