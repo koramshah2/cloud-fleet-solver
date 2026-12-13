@@ -38,6 +38,7 @@ _EDGE_COOLDOWN_UNTIL: Dict[str, float] = {}
 _EDGE_COOLDOWN_SEC = 1800.0
 _EDGE_HOST_COOLDOWN_UNTIL: Dict[Tuple[str, str], float] = {}
 _EDGE_HOST_COOLDOWN_SEC = 600.0
+EDGE_SOFT_SPILLOVER_RATIO = float(os.getenv("EDGE_SOFT_SPILLOVER_RATIO", "0.78") or 0.78)
 _DENO_OVERFLOW_CACHE: Dict[str, Any] = {"ts": 0.0, "urls": []}
 
 _EDGE_QUOTA_LOCK = threading.Lock()
@@ -370,7 +371,7 @@ def get_overflow_edge_proxies():
 
 
 def _build_weighted_proxy_ring(cf_nodes: List[str], overflow_nodes: List[str]) -> List[str]:
-    """Builds a deterministic multi-ASN Smooth Weighted Round-Robin ring (CF:4, Deno:2, Supabase:1, Other:2)."""
+    """Builds a deterministic multi-ASN Smooth Weighted Round-Robin ring (CF:6, Deno:2, Supabase:1, Other:2)."""
     unique: List[str] = []
     for u in list(cf_nodes or []) + list(overflow_nodes or []):
         if u and u not in unique and "agorameet." not in u.lower():
@@ -382,7 +383,7 @@ def _build_weighted_proxy_ring(cf_nodes: List[str], overflow_nodes: List[str]) -
     for u in unique:
         fam = _provider_family(u)
         if fam == "cloudflare":
-            weights[u] = 4
+            weights[u] = 6
         elif fam == "deno":
             weights[u] = 2
         elif fam == "supabase":
@@ -420,9 +421,25 @@ def get_edge_candidates(account_index: int = 1, max_cf: int = 1, target_host: Op
     primary = ring[(max(1, int(account_index or 1)) - 1) % len(ring)]
     primary_fam = _provider_family(primary)
     node_pos = {u: idx for idx, u in enumerate(unique_nodes)}
+    primary_util = _get_edge_utilization(primary)
+    primary_hot = (
+        primary_util >= EDGE_SOFT_SPILLOVER_RATIO
+        and any(
+            (_get_edge_utilization(u) < primary_util - 0.15)
+            and not _is_edge_cooled_down(u, now_ts)
+            and not _is_edge_host_cooled_down(u, target_host, now_ts)
+            for u in unique_nodes
+            if u != primary
+        )
+    )
 
     candidates: List[str] = []
-    if not _is_edge_cooled_down(primary, now_ts) and not _is_edge_host_cooled_down(primary, target_host, now_ts) and _get_edge_utilization(primary) < 1.0:
+    if (
+        not primary_hot
+        and not _is_edge_cooled_down(primary, now_ts)
+        and not _is_edge_host_cooled_down(primary, target_host, now_ts)
+        and primary_util < 1.0
+    ):
         candidates.append(primary)
 
     healthy_under = [
@@ -432,7 +449,10 @@ def get_edge_candidates(account_index: int = 1, max_cf: int = 1, target_host: Op
         and not _is_edge_host_cooled_down(u, target_host, now_ts)
         and _get_edge_utilization(u) < 1.0
     ]
-    healthy_under.sort(key=lambda u: (0 if _provider_family(u) != primary_fam else 1, _get_edge_utilization(u), node_pos[u]))
+    if primary_hot:
+        healthy_under.sort(key=lambda u: (_get_edge_utilization(u), 0 if _provider_family(u) != primary_fam else 1, node_pos[u]))
+    else:
+        healthy_under.sort(key=lambda u: (0 if _provider_family(u) != primary_fam else 1, _get_edge_utilization(u), node_pos[u]))
     candidates.extend(healthy_under)
 
     over_budget_warm = [
