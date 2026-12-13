@@ -38,7 +38,7 @@ _EDGE_COOLDOWN_UNTIL: Dict[str, float] = {}
 _EDGE_COOLDOWN_SEC = 1800.0
 _EDGE_HOST_COOLDOWN_UNTIL: Dict[Tuple[str, str], float] = {}
 _EDGE_HOST_COOLDOWN_SEC = 600.0
-EDGE_SOFT_SPILLOVER_RATIO = float(os.getenv("EDGE_SOFT_SPILLOVER_RATIO", "0.78") or 0.78)
+EDGE_SOFT_SPILLOVER_RATIO = float(os.getenv("EDGE_SOFT_SPILLOVER_RATIO", "0.75") or 0.75)
 _DENO_OVERFLOW_CACHE: Dict[str, Any] = {"ts": 0.0, "urls": []}
 
 _EDGE_QUOTA_LOCK = threading.Lock()
@@ -371,7 +371,7 @@ def get_overflow_edge_proxies():
 
 
 def _build_weighted_proxy_ring(cf_nodes: List[str], overflow_nodes: List[str]) -> List[str]:
-    """Builds a deterministic multi-ASN Smooth Weighted Round-Robin ring (CF:6, Deno:2, Supabase:1, Other:2)."""
+    """Builds a deterministic multi-ASN Smooth Weighted Round-Robin ring (CF:8, Deno:2, Supabase:1, Other:2)."""
     unique: List[str] = []
     for u in list(cf_nodes or []) + list(overflow_nodes or []):
         if u and u not in unique and "agorameet." not in u.lower():
@@ -383,7 +383,7 @@ def _build_weighted_proxy_ring(cf_nodes: List[str], overflow_nodes: List[str]) -
     for u in unique:
         fam = _provider_family(u)
         if fam == "cloudflare":
-            weights[u] = 6
+            weights[u] = 8
         elif fam == "deno":
             weights[u] = 2
         elif fam == "supabase":
