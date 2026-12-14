@@ -103,6 +103,8 @@ def _provider_family(url: str) -> str:
         return "deno"
     if host.endswith("supabase.co"):
         return "supabase"
+    if host.endswith("vercel.app") or "vercel.app" in host:
+        return "vercel"
     return "other"
 
 
@@ -115,6 +117,8 @@ def _provider_daily_budget(url: str) -> int:
         return max(100, int(os.getenv("DENO_DAILY_SOFT_BUDGET", "22000") or 22000))
     if fam == "supabase":
         return max(100, int(os.getenv("SUPABASE_DAILY_SOFT_BUDGET", "11000") or 11000))
+    if fam == "vercel":
+        return max(100, int(os.getenv("VERCEL_DAILY_SOFT_BUDGET", "4000") or 4000))
     return max(100, int(os.getenv("OTHER_EDGE_DAILY_SOFT_BUDGET", "20000") or 20000))
 
 
@@ -357,9 +361,15 @@ def _mark_edge_host_cooled_down(url: str, target_host: str, duration_sec: float 
 
 
 def get_overflow_edge_proxies():
-    """Returns configured non-CF overflow edge proxies (Supabase Edge + live Deno Deploy + EXTRA_EDGE_PROXIES)."""
+    """Returns configured non-CF overflow edge proxies (Supabase Edge + Vercel + live Deno Deploy + EXTRA_EDGE_PROXIES)."""
     extra = [u.strip() for u in os.getenv("EXTRA_EDGE_PROXIES", "").split(",") if u.strip().startswith("https://")]
     out = list(OVERFLOW_EDGE_PROXIES)
+    if os.getenv("VERCEL_PROXY_DISABLED", "0").strip() != "1":
+        vercel_u = _normalize_proxy_url(
+            os.getenv("VERCEL_PROXY_URL") or "https://aaa-fleet-proxy.vercel.app/api/fleet-proxy"
+        )
+        if vercel_u and vercel_u not in out:
+            out.append(vercel_u)
     for du in _discover_deno_overflow_proxies():
         if du not in out:
             out.append(du)
@@ -371,7 +381,7 @@ def get_overflow_edge_proxies():
 
 
 def _build_weighted_proxy_ring(cf_nodes: List[str], overflow_nodes: List[str]) -> List[str]:
-    """Builds a deterministic multi-ASN Smooth Weighted Round-Robin ring (CF:8, Deno:2, Supabase:1, Other:2)."""
+    """Builds a deterministic multi-ASN Smooth Weighted Round-Robin ring (CF:8, Deno:2, Supabase:1, Vercel:1, Other:2)."""
     unique: List[str] = []
     for u in list(cf_nodes or []) + list(overflow_nodes or []):
         if u and u not in unique and "agorameet." not in u.lower():
@@ -387,6 +397,8 @@ def _build_weighted_proxy_ring(cf_nodes: List[str], overflow_nodes: List[str]) -
         elif fam == "deno":
             weights[u] = 2
         elif fam == "supabase":
+            weights[u] = 1
+        elif fam == "vercel":
             weights[u] = 1
         else:
             weights[u] = 2
