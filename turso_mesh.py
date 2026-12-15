@@ -250,6 +250,7 @@ def build_tokens_summary(tokens_map: dict) -> dict:
         ("BLZ", ("bluzo_init_data", "bluzo_game_bot_init_data")),
         ("GDI", ("goldenisland_init_data", "goldenislandy_bot_init_data")),
         ("LT", ("lifetimetech_init_data", "lifetimetechbot_init_data")),
+        ("PKX", ("pokexel_init_data", "pokexelbot_init_data")),
     )
     for uid, tok in tokens_map.items():
         if not isinstance(tok, dict):
