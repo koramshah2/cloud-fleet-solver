@@ -118,7 +118,7 @@ def _provider_daily_budget(url: str) -> int:
     if fam == "supabase":
         return max(100, int(os.getenv("SUPABASE_DAILY_SOFT_BUDGET", "11000") or 11000))
     if fam == "vercel":
-        return max(100, int(os.getenv("VERCEL_DAILY_SOFT_BUDGET", "4000") or 4000))
+        return max(100, int(os.getenv("VERCEL_DAILY_SOFT_BUDGET", "2400") or 2400))
     return max(100, int(os.getenv("OTHER_EDGE_DAILY_SOFT_BUDGET", "20000") or 20000))
 
 
@@ -399,11 +399,14 @@ def _build_weighted_proxy_ring(cf_nodes: List[str], overflow_nodes: List[str]) -
         elif fam == "supabase":
             weights[u] = 1
         elif fam == "vercel":
-            weights[u] = 1
+            # Keep Vercel strictly in overflow/failover pool (`weight=0`) to preserve 100k/mo Hobby allowance
+            weights[u] = 0
         else:
             weights[u] = 2
 
     total_w = sum(weights.values())
+    if total_w <= 0:
+        return list(unique)
     cur: Dict[str, int] = {u: 0 for u in unique}
     ring: List[str] = []
     for _ in range(total_w):
