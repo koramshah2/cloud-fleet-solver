@@ -251,6 +251,10 @@ def build_tokens_summary(tokens_map: dict) -> dict:
         ("GDI", ("goldenisland_init_data", "goldenislandy_bot_init_data")),
         ("LT", ("lifetimetech_init_data", "lifetimetechbot_init_data")),
         ("PKX", ("pokexel_init_data", "pokexelbot_init_data")),
+        ("PXM", ("pixelmine_init_data", "pixel_mine_ton_bot_init_data")),
+        ("QNT", ("qantum_init_data", "qantumonline_bot_init_data")),
+        ("FH", ("frozenhook_init_data", "frozenhookbot_init_data")),
+        ("SC", ("snowclash_init_data", "snowclashbot_init_data")),
     )
     for uid, tok in tokens_map.items():
         if not isinstance(tok, dict):
