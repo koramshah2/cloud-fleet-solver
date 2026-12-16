@@ -255,6 +255,7 @@ def build_tokens_summary(tokens_map: dict) -> dict:
         ("QNT", ("qantum_init_data", "qantumonline_bot_init_data")),
         ("FH", ("frozenhook_init_data", "frozenhookbot_init_data")),
         ("SC", ("snowclash_init_data", "snowclashbot_init_data")),
+        ("XLTT", ("xelanthantoc_init_data", "xelanthantocbot_init_data")),
     )
     for uid, tok in tokens_map.items():
         if not isinstance(tok, dict):
