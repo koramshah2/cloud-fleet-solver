@@ -442,22 +442,36 @@ def turso_keys(pattern: str = "%") -> List[str]:
 
 def turso_mget(keys: List[str], chunk_size: int = 20, timeout: float = 18.0) -> Dict[str, Any]:
     """
-    Batch-fetches multiple keys from `kv_mesh`, chunked to prevent single-query payload timeouts.
+    Batch-fetches multiple keys from `kv_mesh` concurrently in bounded chunks to prevent payload timeouts.
     """
     if not keys:
         return {}
-    result: Dict[str, Any] = {}
     step = max(1, int(chunk_size))
-    for i in range(0, len(keys), step):
-        chunk = keys[i:i + step]
+    chunks = [keys[i:i + step] for i in range(0, len(keys), step)]
+
+    def _fetch_chunk(chunk: List[str]) -> Dict[str, Any]:
         placeholders = ",".join(["?"] * len(chunk))
         rows = turso_execute(f"SELECT key, val FROM kv_mesh WHERE key IN ({placeholders});", chunk, timeout=timeout)
+        out: Dict[str, Any] = {}
         if rows:
             for r in rows:
                 if len(r) >= 2:
                     k = r[0].get("value")
                     v = _decode_stored_value(r[1].get("value"))
-                    result[k] = v
+                    out[k] = v
+        return out
+
+    result: Dict[str, Any] = {}
+    if len(chunks) <= 1:
+        for chunk in chunks:
+            result.update(_fetch_chunk(chunk))
+        return result
+
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(chunks))) as ex:
+        for part in ex.map(_fetch_chunk, chunks):
+            if part:
+                result.update(part)
     return result
 
 def turso_mset(mapping: Dict[str, Any]) -> bool:
@@ -908,13 +922,14 @@ try:
     ) -> Dict[str, Any]:
         if not keys or not TURSO_URL or not TURSO_TOKEN:
             return {}
+        import asyncio
         http_url = TURSO_URL.replace("libsql://", "https://").rstrip("/") + "/v2/pipeline"
         res: Dict[str, Any] = {}
         step = max(1, int(chunk_size))
+        chunks = [keys[i:i + step] for i in range(0, len(keys), step)]
         try:
             async with await _get_or_create_session(session) as s:
-                for i in range(0, len(keys), step):
-                    chunk = keys[i:i + step]
+                async def _fetch_chunk(chunk: List[str]) -> Dict[str, Any]:
                     placeholders = ",".join(["?"] * len(chunk))
                     payload = {
                         "requests": [
@@ -927,6 +942,7 @@ try:
                             }
                         ]
                     }
+                    out: Dict[str, Any] = {}
                     async with s.post(
                         http_url,
                         json=payload,
@@ -940,7 +956,13 @@ try:
                                 if len(r) >= 2:
                                     k = r[0].get("value")
                                     v = _decode_stored_value(r[1].get("value"))
-                                    res[k] = v
+                                    out[k] = v
+                    return out
+
+                parts = await asyncio.gather(*[_fetch_chunk(c) for c in chunks], return_exceptions=True)
+                for part in parts:
+                    if isinstance(part, dict):
+                        res.update(part)
         except Exception as e:
             logger.debug(f"async_turso_mget error: {e}")
         return res
