@@ -440,21 +440,24 @@ def turso_keys(pattern: str = "%") -> List[str]:
         return [r[0].get("value") for r in rows if r and len(r) > 0 and r[0].get("value")]
     return []
 
-def turso_mget(keys: List[str]) -> Dict[str, Any]:
+def turso_mget(keys: List[str], chunk_size: int = 20, timeout: float = 18.0) -> Dict[str, Any]:
     """
-    Batch-fetches multiple keys from `kv_mesh` in a single query.
+    Batch-fetches multiple keys from `kv_mesh`, chunked to prevent single-query payload timeouts.
     """
     if not keys:
         return {}
-    placeholders = ",".join(["?"] * len(keys))
-    rows = turso_execute(f"SELECT key, val FROM kv_mesh WHERE key IN ({placeholders});", keys)
-    result = {}
-    if rows:
-        for r in rows:
-            if len(r) >= 2:
-                k = r[0].get("value")
-                v = _decode_stored_value(r[1].get("value"))
-                result[k] = v
+    result: Dict[str, Any] = {}
+    step = max(1, int(chunk_size))
+    for i in range(0, len(keys), step):
+        chunk = keys[i:i + step]
+        placeholders = ",".join(["?"] * len(chunk))
+        rows = turso_execute(f"SELECT key, val FROM kv_mesh WHERE key IN ({placeholders});", chunk, timeout=timeout)
+        if rows:
+            for r in rows:
+                if len(r) >= 2:
+                    k = r[0].get("value")
+                    v = _decode_stored_value(r[1].get("value"))
+                    result[k] = v
     return result
 
 def turso_mset(mapping: Dict[str, Any]) -> bool:
@@ -897,43 +900,50 @@ try:
             logger.debug(f"async_turso_keys error: {e}")
         return []
 
-    async def async_turso_mget(keys: List[str], session: Optional[aiohttp.ClientSession] = None) -> Dict[str, Any]:
+    async def async_turso_mget(
+        keys: List[str],
+        session: Optional[aiohttp.ClientSession] = None,
+        chunk_size: int = 20,
+        timeout: float = 18.0,
+    ) -> Dict[str, Any]:
         if not keys or not TURSO_URL or not TURSO_TOKEN:
             return {}
-        placeholders = ",".join(["?"] * len(keys))
         http_url = TURSO_URL.replace("libsql://", "https://").rstrip("/") + "/v2/pipeline"
-        payload = {
-            "requests": [
-                {
-                    "type": "execute",
-                    "stmt": {
-                        "sql": f"SELECT key, val FROM kv_mesh WHERE key IN ({placeholders});",
-                        "args": [{"type": "text", "value": str(k)} for k in keys]
-                    }
-                }
-            ]
-        }
+        res: Dict[str, Any] = {}
+        step = max(1, int(chunk_size))
         try:
             async with await _get_or_create_session(session) as s:
-                async with s.post(
-                    http_url,
-                    json=payload,
-                    headers={"Authorization": f"Bearer {TURSO_TOKEN}", "Content-Type": "application/json"},
-                    timeout=aiohttp.ClientTimeout(total=8)
-                ) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        rows = data.get("results", [{}])[0].get("response", {}).get("result", {}).get("rows", [])
-                        res = {}
-                        for r in rows:
-                            if len(r) >= 2:
-                                k = r[0].get("value")
-                                v = _decode_stored_value(r[1].get("value"))
-                                res[k] = v
-                        return res
+                for i in range(0, len(keys), step):
+                    chunk = keys[i:i + step]
+                    placeholders = ",".join(["?"] * len(chunk))
+                    payload = {
+                        "requests": [
+                            {
+                                "type": "execute",
+                                "stmt": {
+                                    "sql": f"SELECT key, val FROM kv_mesh WHERE key IN ({placeholders});",
+                                    "args": [{"type": "text", "value": str(k)} for k in chunk]
+                                }
+                            }
+                        ]
+                    }
+                    async with s.post(
+                        http_url,
+                        json=payload,
+                        headers={"Authorization": f"Bearer {TURSO_TOKEN}", "Content-Type": "application/json"},
+                        timeout=aiohttp.ClientTimeout(total=timeout)
+                    ) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            rows = data.get("results", [{}])[0].get("response", {}).get("result", {}).get("rows", [])
+                            for r in rows:
+                                if len(r) >= 2:
+                                    k = r[0].get("value")
+                                    v = _decode_stored_value(r[1].get("value"))
+                                    res[k] = v
         except Exception as e:
             logger.debug(f"async_turso_mget error: {e}")
-        return {}
+        return res
 
     async def async_turso_sadd(key: str, member: str, session: Optional[aiohttp.ClientSession] = None) -> bool:
         cur = await async_turso_get(key, session=session)
