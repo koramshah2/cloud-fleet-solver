@@ -176,18 +176,20 @@ def _sync_edge_quota_turso(force: bool = False) -> None:
                 pass
 
         remote_cd: Dict[str, float] = {}
+        raw_cd_len = 0
         try:
             raw_cd = turso_get("fleet:edge_cooldowns")
             if raw_cd:
                 parsed_cd = json.loads(raw_cd) if isinstance(raw_cd, str) else raw_cd
                 if isinstance(parsed_cd, dict):
+                    raw_cd_len = len(parsed_cd)
                     remote_cd = {str(k): float(v or 0.0) for k, v in parsed_cd.items() if float(v or 0.0) > now_ts}
         except Exception:
             pass
         for u, exp in local_cd.items():
             if float(exp or 0.0) > now_ts:
                 remote_cd[u] = max(float(remote_cd.get(u, 0.0) or 0.0), float(exp))
-        if cd_dirty:
+        if cd_dirty or len(remote_cd) != raw_cd_len:
             try:
                 turso_set("fleet:edge_cooldowns", remote_cd)
             except Exception:
