@@ -718,7 +718,10 @@ async def edge_api_request(
                     "timeout": aiohttp.ClientTimeout(total=float(timeout)),
                 }
                 if m_up in ("POST", "PUT", "PATCH") and data is not None:
-                    kw["json"] = data
+                    if isinstance(data, (str, bytes)):
+                        kw["data"] = data
+                    else:
+                        kw["json"] = data
                 async with session.request(m_up, url, **kw) as resp:
                     last_st, last_raw = int(resp.status), await resp.text()
                     if isinstance(resp_headers_out, dict):
@@ -746,7 +749,10 @@ async def edge_api_request(
                     "timeout": aiohttp.ClientTimeout(total=float(timeout)),
                 }
                 if m_up in ("POST", "PUT", "PATCH") and data is not None:
-                    kw["json"] = data
+                    if isinstance(data, (str, bytes)):
+                        kw["data"] = data
+                    else:
+                        kw["json"] = data
                 async with session.request(m_up, url, **kw) as resp:
                     last_st, last_raw = int(resp.status), await resp.text()
                     if isinstance(resp_headers_out, dict):
