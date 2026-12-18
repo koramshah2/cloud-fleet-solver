@@ -256,6 +256,10 @@ def build_tokens_summary(tokens_map: dict) -> dict:
         ("FH", ("frozenhook_init_data", "frozenhookbot_init_data")),
         ("SC", ("snowclash_init_data", "snowclashbot_init_data")),
         ("XLTT", ("xelanthantoc_init_data", "xelanthantocbot_init_data")),
+        ("CHR", ("cherryrush_init_data", "cherryrushbot_init_data")),
+        ("MBX", ("mbux_init_data", "mbuxbot_init_data")),
+        ("TNS", ("tanos_init_data", "tanos_us_bot_init_data")),
+        ("OLM", ("olimpiks_init_data", "olimpiks_bot_init_data")),
     )
     for uid, tok in tokens_map.items():
         if not isinstance(tok, dict):
