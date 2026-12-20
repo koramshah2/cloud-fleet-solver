@@ -260,6 +260,7 @@ def build_tokens_summary(tokens_map: dict) -> dict:
         ("MBX", ("mbux_init_data", "mbuxbot_init_data")),
         ("TNS", ("tanos_init_data", "tanos_us_bot_init_data")),
         ("OLM", ("olimpiks_init_data", "olimpiks_bot_init_data")),
+    ("EDG", ("earndoge_init_data", "earndogebot_init_data")),
     )
     for uid, tok in tokens_map.items():
         if not isinstance(tok, dict):
