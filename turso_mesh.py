@@ -83,7 +83,7 @@ def turso_execute(sql: str, args: Optional[List[Any]] = None, timeout: float = 8
             data = json.loads(resp.read().decode("utf-8"))
             results = data.get("results", [])
             if results and results[0].get("type") == "ok":
-                return results[0].get("response", {}).get("result", {}).get("rows", [])
+                return (((results[0] or {}).get("response") or {}).get("result") or {}).get("rows") or []
             elif results and results[0].get("type") == "error":
                 logger.error(f"Turso Hrana error: {results[0].get('error')}")
                 return None
@@ -180,6 +180,7 @@ def build_accounts_slim(accounts: list) -> list:
             "phone": a.get("phone", ""),
             "status": a.get("status", "active"),
             "session_revoked": bool(a.get("session_revoked", False)),
+            "temp_money_only": bool(a.get("temp_money_only", False)),
             "added_at": a.get("added_at", ""),
             "email": a.get("email") or a.get("recovery_email") or a.get("login_email") or "",
             "login_email": a.get("login_email") or "",
@@ -256,11 +257,17 @@ def build_tokens_summary(tokens_map: dict) -> dict:
         ("FH", ("frozenhook_init_data", "frozenhookbot_init_data")),
         ("SC", ("snowclash_init_data", "snowclashbot_init_data")),
         ("XLTT", ("xelanthantoc_init_data", "xelanthantocbot_init_data")),
+        ("UFC", ("ufocow_init_data", "ufocow_bot_init_data")),
         ("CHR", ("cherryrush_init_data", "cherryrushbot_init_data")),
         ("MBX", ("mbux_init_data", "mbuxbot_init_data")),
         ("TNS", ("tanos_init_data", "tanos_us_bot_init_data")),
         ("OLM", ("olimpiks_init_data", "olimpiks_bot_init_data")),
-    ("EDG", ("earndoge_init_data", "earndogebot_init_data")),
+        ("EDG", ("earndoge_init_data", "earndogebot_init_data")),
+        ("GE", ("goblinempire_init_data", "goblinempirebot_init_data")),
+        ("FID", ("fidminer_init_data", "fidminer_bot_init_data")),
+        ("GMM", ("gramminer_init_data", "gramminer_bot_init_data")),
+        ("FLX", ("flux_init_data", "flux_bot_init_data")),
+        ("SNW", ("snowearn_init_data", "snowearn_bot_init_data")),
     )
     for uid, tok in tokens_map.items():
         if not isinstance(tok, dict):
@@ -293,6 +300,16 @@ def turso_set(key: str, value: Any, ttl: Optional[int] = None) -> bool:
     """
     if value is None:
         return turso_delete(key)
+
+    # Strip transient in-memory scratch keys before persisting account rosters so _partial_tokens never bloats Turso
+    if key in ("fleet:accounts", "fleet:live_state") and isinstance(value, list):
+        if any(isinstance(a, dict) and ("_partial_tokens" in a or "_extract_bots" in a) for a in value):
+            value = [
+                {k: v for k, v in a.items() if k not in ("_partial_tokens", "_extract_bots")}
+                if isinstance(a, dict) and ("_partial_tokens" in a or "_extract_bots" in a)
+                else a
+                for a in value
+            ]
 
     val_str = json.dumps(value) if not isinstance(value, str) else value
     now_ts = int(time.time())
@@ -360,26 +377,49 @@ def turso_delete(key: str) -> bool:
 
 def turso_acquire_lock(lock_key: str, owner_id: str, ttl_seconds: int = 60) -> bool:
     """
-    Acquires an atomic distributed lock in Turso LibSQL kv_mesh with TTL.
+    Acquires an atomic distributed lock in Turso LibSQL kv_mesh with TTL in a
+    single Hrana v2 pipeline roundtrip (DELETE expired -> UPDATE owner ->
+    INSERT OR IGNORE -> SELECT owner).
     Guarantees mutual exclusion across all cloud runners, GitHub Actions, and VPS containers.
     Prevents simultaneous MTProto connections on the same account from different IPs (AuthKeyDuplicatedError).
     """
     now_ts = int(time.time())
     try:
-        # Clean up expired lock if past TTL
-        turso_execute("DELETE FROM kv_mesh WHERE key = ? AND (? - updated_at) >= ?;", [lock_key, now_ts, ttl_seconds])
-        # Check current holder
-        rows = turso_execute("SELECT val, updated_at FROM kv_mesh WHERE key = ? LIMIT 1;", [lock_key])
-        if rows and len(rows) > 0 and len(rows[0]) > 0:
-            holder = rows[0][0].get("value")
-            if holder == owner_id:
-                turso_execute("UPDATE kv_mesh SET updated_at = ? WHERE key = ?;", [now_ts, lock_key])
-                return True
+        batch_reqs = [
+            {
+                "type": "execute",
+                "stmt": {
+                    "sql": "DELETE FROM kv_mesh WHERE key = ? AND (? - updated_at) >= ?;",
+                    "args": [_format_hrana_arg(lock_key), _format_hrana_arg(now_ts), _format_hrana_arg(ttl_seconds)],
+                },
+            },
+            {
+                "type": "execute",
+                "stmt": {
+                    "sql": "UPDATE kv_mesh SET updated_at = ? WHERE key = ? AND val = ?;",
+                    "args": [_format_hrana_arg(now_ts), _format_hrana_arg(lock_key), _format_hrana_arg(owner_id)],
+                },
+            },
+            {
+                "type": "execute",
+                "stmt": {
+                    "sql": "INSERT OR IGNORE INTO kv_mesh (key, val, updated_at) VALUES (?, ?, ?);",
+                    "args": [_format_hrana_arg(lock_key), _format_hrana_arg(owner_id), _format_hrana_arg(now_ts)],
+                },
+            },
+            {
+                "type": "execute",
+                "stmt": {
+                    "sql": "SELECT val FROM kv_mesh WHERE key = ? LIMIT 1;",
+                    "args": [_format_hrana_arg(lock_key)],
+                },
+            },
+        ]
+        results = turso_execute_batch(batch_reqs, timeout=8.0)
+        if not results or len(results) < 4 or results[3].get("type") != "ok":
             return False
-        # Insert fresh lock atomically without triggering UNIQUE constraint ERROR logs under contention
-        turso_execute("INSERT OR IGNORE INTO kv_mesh (key, val, updated_at) VALUES (?, ?, ?);", [lock_key, owner_id, now_ts])
-        chk = turso_execute("SELECT val FROM kv_mesh WHERE key = ? LIMIT 1;", [lock_key])
-        return bool(chk and len(chk) > 0 and len(chk[0]) > 0 and chk[0][0].get("value") == owner_id)
+        rows = (((results[3] or {}).get("response") or {}).get("result") or {}).get("rows") or []
+        return bool(rows and len(rows) > 0 and len(rows[0]) > 0 and rows[0][0].get("value") == owner_id)
     except Exception as e:
         logger.debug(f"Lock acquire note for {lock_key}: {e}")
         return False
@@ -816,7 +856,7 @@ try:
                         data = await resp.json()
                         results = data.get("results", [])
                         if results and results[0].get("type") == "ok":
-                            rows = results[0].get("response", {}).get("result", {}).get("rows", [])
+                            rows = (((results[0] or {}).get("response") or {}).get("result") or {}).get("rows") or []
                             if rows and len(rows) > 0 and len(rows[0]) > 0:
                                 return _decode_stored_value(rows[0][0].get("value"))
         except Exception as e:
@@ -913,7 +953,7 @@ try:
                 ) as resp:
                     if resp.status == 200:
                         data = await resp.json()
-                        rows = data.get("results", [{}])[0].get("response", {}).get("result", {}).get("rows", [])
+                        rows = ((((data.get("results") or [{}])[0] or {}).get("response") or {}).get("result") or {}).get("rows") or []
                         return [r[0].get("value") for r in rows if r and r[0].get("value")]
         except Exception as e:
             logger.debug(f"async_turso_keys error: {e}")
@@ -956,7 +996,7 @@ try:
                     ) as resp:
                         if resp.status == 200:
                             data = await resp.json()
-                            rows = data.get("results", [{}])[0].get("response", {}).get("result", {}).get("rows", [])
+                            rows = ((((data.get("results") or [{}])[0] or {}).get("response") or {}).get("result") or {}).get("rows") or []
                             for r in rows:
                                 if len(r) >= 2:
                                     k = r[0].get("value")
