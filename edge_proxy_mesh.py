@@ -553,8 +553,8 @@ def edge_request(
         try:
             _record_edge_request(c_url, target_host=target_host)
             resp = requests.post(c_url, json=payload, headers=proxy_headers, timeout=timeout)
-            if resp.status_code == 429:
-                _mark_edge_cooled_down(c_url)
+            if resp.status_code in (402, 429):
+                _mark_edge_cooled_down(c_url, duration_sec=86400.0 if resp.status_code == 402 else _EDGE_COOLDOWN_SEC)
                 continue
             if resp.status_code == 403 and "allowlist" in (resp.text or "").lower():
                 _mark_edge_host_cooled_down(c_url, target_host)
@@ -634,11 +634,11 @@ async def edge_fetch(
                 node_url,
                 json=payload,
                 headers=proxy_headers,
-                timeout=aiohttp.ClientTimeout(total=float(timeout)),
+                timeout=aiohttp.ClientTimeout(total=float(timeout), sock_connect=min(4.5, float(timeout))),
             ) as resp:
-                if resp.status == 429:
-                    _mark_edge_cooled_down(node_url)
-                    last_err = "HTTP 429"
+                if resp.status in (402, 429):
+                    _mark_edge_cooled_down(node_url, duration_sec=86400.0 if resp.status == 402 else _EDGE_COOLDOWN_SEC)
+                    last_err = f"HTTP {resp.status}"
                     if attempt + 1 < max_tries:
                         continue
                 if resp.status in (502, 503, 504, 520, 521, 522, 523, 524) and attempt + 1 < max_tries:
@@ -681,6 +681,7 @@ async def edge_fetch(
                 return int(resp.status or 502), json.dumps(env_data) if isinstance(env_data, (dict, list)) else str(env_data)
         except (asyncio.TimeoutError, OSError, Exception) as exc:
             last_err = f"{type(exc).__name__}: {str(exc)[:100]}"
+            _mark_edge_cooled_down(node_url, duration_sec=300.0)
             if attempt + 1 < max_tries:
                 await asyncio.sleep(0.35)
                 continue
@@ -770,3 +771,105 @@ async def edge_api_request(
         await asyncio.sleep(random.uniform(0.45, 1.05) * (attempt + 1))
 
     return last_st, last_raw
+
+
+async def edge_binary_post(
+    session: Any,
+    url: str,
+    body_bytes: bytes,
+    headers: Optional[Dict[str, str]] = None,
+    *,
+    use_edge_proxy: bool = True,
+    proxy_url: Optional[str] = None,
+    account_index: int = 1,
+    timeout: float = 18.0,
+    retries: int = 2,
+) -> Tuple[int, bytes, str]:
+    """Binary-safe POST via sticky Cloudflare Data-Plane Workers (`data_b64`/`resp_b64`), never falling back to direct IP when proxied."""
+    import base64
+    import aiohttp
+
+    hdrs = dict(headers or {})
+    if proxy_url:
+        try:
+            async with session.post(
+                url,
+                data=body_bytes,
+                headers=hdrs,
+                proxy=proxy_url,
+                timeout=aiohttp.ClientTimeout(total=float(timeout)),
+            ) as resp:
+                return int(resp.status), await resp.read(), ""
+        except Exception as exc:
+            return 0, b"", f"proxy_error:{type(exc).__name__}:{exc}"
+
+    if not use_edge_proxy:
+        try:
+            async with session.post(
+                url,
+                data=body_bytes,
+                headers=hdrs,
+                timeout=aiohttp.ClientTimeout(total=float(timeout)),
+            ) as resp:
+                return int(resp.status), await resp.read(), ""
+        except Exception as exc:
+            return 0, b"", f"{type(exc).__name__}:{exc}"
+
+    cf_nodes = get_cf_data_plane_proxies()
+    sec_key = (os.getenv("SECRET_KEY") or os.getenv("CF_SECRET_KEY") or "").strip()
+    if not cf_nodes or not sec_key:
+        return 0, b"", "edge_binary_missing_cf_or_secret"
+
+    target_host = _extract_host(url)
+    b64_in = base64.b64encode(bytes(body_bytes or b"")).decode("ascii")
+    payload = {
+        "method": "POST",
+        "url": url,
+        "headers": hdrs,
+        "data_b64": b64_in,
+        "resp_b64": True,
+    }
+    proxy_headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {sec_key}",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+    }
+    base_slot = max(0, int(account_index or 1) - 1)
+    max_tries = max(1, int(retries or 1) + 1)
+    last_err = "unknown"
+    for attempt in range(max_tries):
+        now_t = time.time()
+        healthy = [u for u in cf_nodes if not _is_edge_cooled_down(u, now_t) and not _is_edge_host_cooled_down(u, target_host, now_t)]
+        pool = healthy if healthy else cf_nodes
+        node_url = pool[(base_slot + attempt) % len(pool)]
+        try:
+            _record_edge_request(node_url, weight=1, target_host=target_host)
+            async with session.post(
+                node_url,
+                json=payload,
+                headers=proxy_headers,
+                timeout=aiohttp.ClientTimeout(total=float(timeout), sock_connect=min(4.5, float(timeout))),
+            ) as resp:
+                if resp.status in (402, 429):
+                    _mark_edge_cooled_down(node_url, duration_sec=86400.0 if resp.status == 402 else _EDGE_COOLDOWN_SEC)
+                    last_err = f"HTTP {resp.status}"
+                    continue
+                if resp.status >= 500:
+                    last_err = f"HTTP {resp.status}"
+                    await asyncio.sleep(0.35)
+                    continue
+                env_data = await resp.json(content_type=None)
+                if isinstance(env_data, dict) and isinstance(env_data.get("data_b64"), str):
+                    up_status = int(env_data.get("status") or resp.status or 502)
+                    raw_out = base64.b64decode(env_data["data_b64"]) if env_data["data_b64"] else b""
+                    return up_status, raw_out, ""
+                if isinstance(env_data, dict) and env_data.get("ok") is False and "allowlist" in str(env_data.get("error") or "").lower():
+                    _mark_edge_host_cooled_down(node_url, target_host)
+                    last_err = str(env_data.get("error") or "not_allowlisted")
+                    continue
+                last_err = f"bad_binary_envelope:{str(env_data)[:120]}"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}:{str(exc)[:100]}"
+            _mark_edge_cooled_down(node_url, duration_sec=300.0)
+            await asyncio.sleep(0.35)
+    return 0, b"", f"edge_binary_failed:{last_err}"
