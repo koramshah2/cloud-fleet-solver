@@ -686,31 +686,71 @@ def resequence_fleet_accounts(
         except Exception:
             pass
 
-        # Cascade continuous index updates across account:{uid} and Rule-12-safe wallet metadata
-        for acc in reindexed:
-            uid = str(acc.get("user_id") or "").strip()
-            new_idx = int(acc["index"])
-            if not uid:
-                continue
-            try:
-                cur_a = turso_get(f"account:{uid}")
+        # Cascade continuous index updates across account:{uid} and Rule-12-safe wallet metadata in batched HTTP roundtrips
+        remapped_new_idxs = set(idx_remap.values())
+        acc_keys = [f"account:{str(a.get('user_id') or '').strip()}" for a in reindexed if str(a.get("user_id") or "").strip()]
+        vault_uids = [
+            str(a.get("user_id") or "").strip()
+            for a in reindexed
+            if str(a.get("user_id") or "").strip() and int(a["index"]) in remapped_new_idxs
+        ]
+        vault_keys = [f"fleet:wallets_vault:{u}" for u in vault_uids]
+
+        def _chunked_mget(keys_list: List[str], chunk_sz: int = 50) -> Dict[str, Any]:
+            out_m: Dict[str, Any] = {}
+            for _ci in range(0, len(keys_list), chunk_sz):
+                _part = keys_list[_ci:_ci + chunk_sz]
+                if _part:
+                    _res_m = turso_mget(_part) or {}
+                    if isinstance(_res_m, dict):
+                        out_m.update(_res_m)
+            return out_m
+
+        def _make_upsert(k_str: str, obj_val: Any, ts_now: int) -> dict:
+            v_str = json.dumps(obj_val) if not isinstance(obj_val, str) else obj_val
+            return {
+                "type": "execute",
+                "stmt": {
+                    "sql": "INSERT OR REPLACE INTO kv_mesh (key, val, updated_at) VALUES (?, ?, ?);",
+                    "args": [_format_hrana_arg(k_str), _format_hrana_arg(v_str), _format_hrana_arg(ts_now)],
+                },
+            }
+
+        def _flush_upserts(stmts_list: List[dict], batch_sz: int = 25) -> None:
+            for _bi in range(0, len(stmts_list), batch_sz):
+                _b = stmts_list[_bi:_bi + batch_sz]
+                if _b:
+                    turso_execute_batch(_b)
+
+        try:
+            _now_ts_rs = int(time.time())
+            fetched_map = _chunked_mget(acc_keys + vault_keys, chunk_sz=50)
+            pending_upserts: List[dict] = []
+            for acc in reindexed:
+                uid = str(acc.get("user_id") or "").strip()
+                new_idx = int(acc["index"])
+                if not uid:
+                    continue
+                cur_a = fetched_map.get(f"account:{uid}")
+                if isinstance(cur_a, str):
+                    cur_a = _decode_stored_value(cur_a)
                 if isinstance(cur_a, dict):
                     if cur_a.get("index") != new_idx:
                         cur_a["index"] = new_idx
-                        turso_set(f"account:{uid}", cur_a)
+                        pending_upserts.append(_make_upsert(f"account:{uid}", cur_a, _now_ts_rs))
                 else:
-                    turso_set(f"account:{uid}", acc)
-            except Exception:
-                pass
-            if uid in uid_to_new_idx and any(v == new_idx for v in idx_remap.values()):
-                try:
-                    v_obj = turso_get(f"fleet:wallets_vault:{uid}")
+                    pending_upserts.append(_make_upsert(f"account:{uid}", acc, _now_ts_rs))
+                if new_idx in remapped_new_idxs:
+                    v_obj = fetched_map.get(f"fleet:wallets_vault:{uid}")
+                    if isinstance(v_obj, str):
+                        v_obj = _decode_stored_value(v_obj)
                     if isinstance(v_obj, dict):
                         v_obj["account_index"] = new_idx
-                        turso_set(f"fleet:wallets_vault:{uid}", v_obj)
-                        turso_set(f"fleet:wallets_vault:index_{new_idx}", v_obj)
-                except Exception:
-                    pass
+                        pending_upserts.append(_make_upsert(f"fleet:wallets_vault:{uid}", v_obj, _now_ts_rs))
+                        pending_upserts.append(_make_upsert(f"fleet:wallets_vault:index_{new_idx}", v_obj, _now_ts_rs))
+            _flush_upserts(pending_upserts, batch_sz=25)
+        except Exception:
+            pass
 
         # Prune stale index_N slot aliases > max_idx ONLY (NEVER touch permanent fleet:wallets_vault:{uid} per Rule 12)
         try:
@@ -722,10 +762,16 @@ def resequence_fleet_accounts(
             pass
 
         if idx_remap:
-            # Update index field inside flat chain directories (never deleting any wallet records per Rule 12)
-            for chain_k in ("fleet:wallets:ton", "fleet:wallets:evm", "fleet:wallets:tron", "fleet:wallets:solana", "fleet:wallets:btc"):
-                try:
-                    w_data = turso_get(chain_k)
+            # Update index field inside flat chain directories in a single batched fetch/write (never deleting any wallet records per Rule 12)
+            try:
+                _chain_keys = ["fleet:wallets:ton", "fleet:wallets:evm", "fleet:wallets:tron", "fleet:wallets:solana", "fleet:wallets:btc"]
+                _chain_map = turso_mget(_chain_keys) or {}
+                _chain_upserts: List[dict] = []
+                _now_ts_ch = int(time.time())
+                for chain_k in _chain_keys:
+                    w_data = _chain_map.get(chain_k)
+                    if isinstance(w_data, str):
+                        w_data = _decode_stored_value(w_data)
                     changed = False
                     if isinstance(w_data, dict) and isinstance(w_data.get("accounts"), list):
                         for entry in w_data["accounts"]:
@@ -736,7 +782,7 @@ def resequence_fleet_accounts(
                                     changed = True
                         if changed:
                             w_data["accounts"].sort(key=lambda x: int(x.get("index") or 9999))
-                            turso_set(chain_k, w_data)
+                            _chain_upserts.append(_make_upsert(chain_k, w_data, _now_ts_ch))
                     elif isinstance(w_data, list):
                         for entry in w_data:
                             if isinstance(entry, dict):
@@ -746,9 +792,10 @@ def resequence_fleet_accounts(
                                     changed = True
                         if changed:
                             w_data.sort(key=lambda x: int(x.get("index") or 9999))
-                            turso_set(chain_k, w_data)
-                except Exception:
-                    pass
+                            _chain_upserts.append(_make_upsert(chain_k, w_data, _now_ts_ch))
+                _flush_upserts(_chain_upserts, batch_sz=25)
+            except Exception:
+                pass
 
         # Remap 2FA keys cleanly to active accounts & remove orphaned numeric slot keys > max_idx
         try:
